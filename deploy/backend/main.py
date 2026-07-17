@@ -14,17 +14,27 @@ import urllib.error
 import statistics
 import gc
 import uuid
+import csv
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
+from recipe_safety import (
+    DEFAULT_RULE_CONFIG,
+    RECIPE_SAFETY_RULE_VERSION,
+    RULE_DEFS,
+    json_dumps as recipe_json_dumps,
+    parse_workbook as parse_recipe_safety_workbook,
+    write_cleaned_workbook,
+)
+from heating_rate_monitor_service import register_heating_rate_monitor
 
 app = FastAPI(title="Zhiku Device Dashboard API")
 
@@ -37,6 +47,7 @@ app.add_middleware(
 
 DB_CONFIG = {
     'host': os.getenv('DB_HOST', 'localhost'),
+    'port': int(os.getenv('DB_PORT', '3306')),
     'user': os.getenv('DB_USER', 'root'),
     'password': os.getenv('DB_PASS', ''),
     'database': os.getenv('DB_NAME', 'zhiku_db'),
@@ -65,10 +76,15 @@ VERSION_STATS_CACHE_TTL_SECONDS = int(os.getenv('VERSION_STATS_CACHE_TTL_SECONDS
 RECIPE_SEARCH_CACHE_TTL_SECONDS = int(os.getenv('RECIPE_SEARCH_CACHE_TTL_SECONDS', '21600'))
 MAX_RECIPE_SEARCH_DAYS = int(os.getenv('MAX_RECIPE_SEARCH_DAYS', '180'))
 MAX_RECIPE_SEARCH_LIMIT = int(os.getenv('MAX_RECIPE_SEARCH_LIMIT', '300'))
+RECIPE_SAFETY_USAGE_PREWARM_MAX = int(os.getenv('RECIPE_SAFETY_USAGE_PREWARM_MAX', '20'))
 CACHE_DIR = Path(os.getenv('CACHE_DIR', '/app/cache'))
 OIL_THERMAL_DATA_DIR = Path(os.getenv('OIL_THERMAL_DATA_DIR', '/app/data'))
 FAULT_CODE_DATA_PATH = OIL_THERMAL_DATA_DIR / 'fault_codes_latest.json'
 MAX_LOG_ANALYSIS_DOWNLOAD_MB = int(os.getenv('MAX_LOG_ANALYSIS_DOWNLOAD_MB', '80'))
+MAX_LOG_ZIP_MEMBERS = int(os.getenv('MAX_LOG_ZIP_MEMBERS', '5000'))
+MAX_LOG_ZIP_MEMBER_BYTES = int(os.getenv('MAX_LOG_ZIP_MEMBER_MB', '128')) * 1024 * 1024
+MAX_LOG_ZIP_TOTAL_BYTES = int(os.getenv('MAX_LOG_ZIP_TOTAL_MB', '512')) * 1024 * 1024
+MAX_LOG_ZIP_COMPRESSION_RATIO = int(os.getenv('MAX_LOG_ZIP_COMPRESSION_RATIO', '200'))
 AUTH_SECRET = os.getenv('AUTH_SECRET', ADMIN_TOKEN)
 SESSION_TTL_SECONDS = int(os.getenv('SESSION_TTL_SECONDS', str(7 * 24 * 3600)))
 REPORT_CACHE = {}
@@ -102,11 +118,15 @@ LOG_PARSE_TASK_WORKERS = {}
 LOG_PARSE_TASK_WORKERS_LOCK = threading.Lock()
 LOG_PACKAGE_STAGE_LOCKS = {}
 LOG_PACKAGE_STAGE_LOCKS_LOCK = threading.Lock()
+LOG_PARSE_TASK_STALE_MINUTES = int(os.getenv('LOG_PARSE_TASK_STALE_MINUTES', str(AUTO_PARSE_STALE_MINUTES)))
 LOG_LIFECYCLE_MAX_PACKAGES = int(os.getenv('LOG_LIFECYCLE_MAX_PACKAGES', '50'))
 LOG_LIFECYCLE_MAX_DAYS = int(os.getenv('LOG_LIFECYCLE_MAX_DAYS', '180'))
 LOG_PACKAGE_RETRY_LIMIT = int(os.getenv('LOG_PACKAGE_RETRY_LIMIT', '3'))
 LOG_PACKAGE_ZIP_RETENTION_DAYS = int(os.getenv('LOG_PACKAGE_ZIP_RETENTION_DAYS', '7'))
 LOG_PACKAGE_UNZIP_RETENTION_DAYS = int(os.getenv('LOG_PACKAGE_UNZIP_RETENTION_DAYS', '3'))
+RAW_JOB_LOG_WINDOW_BEFORE_SECONDS = int(os.getenv('RAW_JOB_LOG_WINDOW_BEFORE_SECONDS', '300'))
+RAW_JOB_LOG_WINDOW_MAX_LINES = int(os.getenv('RAW_JOB_LOG_WINDOW_MAX_LINES', '12000'))
+RAW_JOB_LOG_WINDOW_TIMEOUT_SECONDS = float(os.getenv('RAW_JOB_LOG_WINDOW_TIMEOUT_SECONDS', '8'))
 
 LOG_KIND_DEFS = {
     'oildrum_board': {
@@ -250,6 +270,31 @@ class LogBackfillRequest(BaseModel):
 class LogPackageRetryRequest(BaseModel):
     stage: str = 'auto'
     force: bool = False
+
+class RecipeSafetyImportRequest(BaseModel):
+    file_path: str
+    batch_name: str = ''
+    output_path: str = ''
+    dry_run: bool = False
+    force: bool = False
+
+class RecipeSafetyUsagePrewarmRequest(BaseModel):
+    batch_id: int = 0
+    risk_level: str = ''
+    rule_codes: str = ''
+    keyword: str = ''
+    category: str = ''
+    min_production_count: int = 0
+    min_power_w: int = 0
+    only_review: bool = False
+    limit: int = 5
+    days: int = MAX_RECIPE_SEARCH_DAYS
+    force_refresh: bool = False
+
+class RecipeSafetyUsagePrewarmRetryRequest(BaseModel):
+    only_failed: bool = True
+    limit: int = 5
+    force_refresh: bool = False
 
 def parse_users():
     raw = os.getenv('ZHIKU_USERS', f"admin:{ADMIN_TOKEN}")
@@ -868,6 +913,31 @@ def init_analytics_db():
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """)
                 cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_usage_daily_local (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        day DATE NOT NULL,
+                        recipe_key VARCHAR(160) NOT NULL,
+                        recipe_id VARCHAR(64) NULL,
+                        recipe_name VARCHAR(255) NULL,
+                        sn VARCHAR(64) NOT NULL,
+                        production_count INT NOT NULL DEFAULT 0,
+                        first_time DATETIME NULL,
+                        last_time DATETIME NULL,
+                        total_duration_seconds BIGINT NOT NULL DEFAULT 0,
+                        max_pot_temp DECIMAL(8,2) NULL,
+                        avg_max_pot_temp DECIMAL(8,2) NULL,
+                        temperature_sample_count BIGINT NOT NULL DEFAULT 0,
+                        action_event_count BIGINT NOT NULL DEFAULT 0,
+                        power_event_count BIGINT NOT NULL DEFAULT 0,
+                        source_job_count INT NOT NULL DEFAULT 0,
+                        updated_at DATETIME NOT NULL,
+                        UNIQUE KEY uniq_recipe_usage_daily(day, recipe_key, sn),
+                        INDEX idx_recipe_usage_daily_recipe(recipe_id, recipe_name),
+                        INDEX idx_recipe_usage_daily_sn(sn, day),
+                        INDEX idx_recipe_usage_daily_day(day)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
                     CREATE TABLE IF NOT EXISTS device_log_event_scans (
                         id BIGINT AUTO_INCREMENT PRIMARY KEY,
                         sn VARCHAR(64) NOT NULL,
@@ -1043,6 +1113,264 @@ def init_analytics_db():
                         UNIQUE KEY uniq_stat_date_sn(stat_date, sn),
                         INDEX idx_stat_date(stat_date),
                         INDEX idx_stat_sn(sn)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_import_batches (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        batch_code VARCHAR(128) NOT NULL,
+                        source_file_name VARCHAR(255) NOT NULL,
+                        source_file_hash CHAR(64) NOT NULL,
+                        source_sheet_name VARCHAR(128) NOT NULL,
+                        row_count INT NOT NULL DEFAULT 0,
+                        success_count INT NOT NULL DEFAULT 0,
+                        failed_count INT NOT NULL DEFAULT 0,
+                        rule_version VARCHAR(64) NOT NULL,
+                        imported_by VARCHAR(64) NULL,
+                        imported_at DATETIME NOT NULL,
+                        status VARCHAR(32) NOT NULL DEFAULT 'IMPORTED',
+                        error_message TEXT NULL,
+                        config_json TEXT NULL,
+                        output_path VARCHAR(500) NULL,
+                        created_at DATETIME NOT NULL,
+                        UNIQUE KEY uniq_recipe_batch_code(batch_code),
+                        INDEX idx_recipe_batch_hash(source_file_hash),
+                        INDEX idx_recipe_batch_time(imported_at)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_base (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        batch_id BIGINT NOT NULL,
+                        recipe_id VARCHAR(64) NOT NULL,
+                        recipe_name VARCHAR(255) NULL,
+                        category VARCHAR(255) NULL,
+                        recipe_type VARCHAR(64) NULL,
+                        production_count INT NOT NULL DEFAULT 0,
+                        device_count INT NOT NULL DEFAULT 0,
+                        customer_count INT NOT NULL DEFAULT 0,
+                        cook_time INT NULL,
+                        cook_step_count INT NOT NULL DEFAULT 0,
+                        wash_step_count INT NOT NULL DEFAULT 0,
+                        moisten_step_count INT NOT NULL DEFAULT 0,
+                        ingredient_count INT NOT NULL DEFAULT 0,
+                        description TEXT NULL,
+                        steps_description TEXT NULL,
+                        ingredient_total_weight DECIMAL(12,3) NULL,
+                        initial_temperature DECIMAL(8,2) NULL,
+                        initial_temperature_array_json LONGTEXT NULL,
+                        cook_steps_json LONGTEXT NULL,
+                        wash_steps_json LONGTEXT NULL,
+                        moisten_steps_json LONGTEXT NULL,
+                        ingredients_json LONGTEXT NULL,
+                        detail_missing TINYINT NOT NULL DEFAULT 0,
+                        source_row_number INT NULL,
+                        created_at DATETIME NOT NULL,
+                        updated_at DATETIME NOT NULL,
+                        UNIQUE KEY uniq_recipe_safety_base(batch_id, recipe_id),
+                        INDEX idx_recipe_safety_base_recipe(recipe_id),
+                        INDEX idx_recipe_safety_base_category(batch_id, category)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_steps (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        batch_id BIGINT NOT NULL,
+                        recipe_id VARCHAR(64) NOT NULL,
+                        recipe_name VARCHAR(255) NULL,
+                        step_index INT NOT NULL,
+                        step_time INT NULL,
+                        inferred_duration_seconds INT NULL,
+                        step_type VARCHAR(32) NULL,
+                        power_w DECIMAL(12,2) NULL,
+                        power_kw DECIMAL(10,3) NULL,
+                        speed VARCHAR(32) NULL,
+                        position VARCHAR(32) NULL,
+                        automatic VARCHAR(32) NULL,
+                        commands TEXT NULL,
+                        raw_json LONGTEXT NULL,
+                        created_at DATETIME NOT NULL,
+                        INDEX idx_recipe_safety_steps_recipe(batch_id, recipe_id),
+                        INDEX idx_recipe_safety_steps_power(batch_id, power_w)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_ingredients (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        batch_id BIGINT NOT NULL,
+                        recipe_id VARCHAR(64) NOT NULL,
+                        recipe_name VARCHAR(255) NULL,
+                        ingredient_index INT NOT NULL,
+                        ingredient_name VARCHAR(255) NULL,
+                        ingredient_id VARCHAR(128) NULL,
+                        dosage DECIMAL(14,3) NULL,
+                        unit VARCHAR(32) NULL,
+                        automatic VARCHAR(32) NULL,
+                        feeding_mode VARCHAR(32) NULL,
+                        position VARCHAR(32) NULL,
+                        raw_json LONGTEXT NULL,
+                        matched_keywords VARCHAR(255) NULL,
+                        created_at DATETIME NOT NULL,
+                        INDEX idx_recipe_safety_ing_recipe(batch_id, recipe_id),
+                        INDEX idx_recipe_safety_ing_name(batch_id, ingredient_name)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_rules (
+                        rule_code VARCHAR(32) PRIMARY KEY,
+                        rule_name VARCHAR(120) NOT NULL,
+                        rule_description TEXT NULL,
+                        enabled TINYINT NOT NULL DEFAULT 1,
+                        severity VARCHAR(16) NOT NULL DEFAULT '中',
+                        config_json TEXT NULL,
+                        created_at DATETIME NOT NULL,
+                        updated_at DATETIME NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_hits (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        batch_id BIGINT NOT NULL,
+                        recipe_id VARCHAR(64) NOT NULL,
+                        recipe_name VARCHAR(255) NULL,
+                        rule_code VARCHAR(32) NOT NULL,
+                        rule_name VARCHAR(120) NOT NULL,
+                        severity VARCHAR(16) NOT NULL,
+                        evidence_type VARCHAR(64) NULL,
+                        evidence_step_index INT NULL,
+                        evidence_time INT NULL,
+                        evidence_power_w DECIMAL(12,2) NULL,
+                        evidence_duration_seconds INT NULL,
+                        evidence_commands TEXT NULL,
+                        evidence_json LONGTEXT NULL,
+                        explanation TEXT NULL,
+                        created_at DATETIME NOT NULL,
+                        INDEX idx_recipe_safety_hits_recipe(batch_id, recipe_id),
+                        INDEX idx_recipe_safety_hits_rule(batch_id, rule_code)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_summary (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        batch_id BIGINT NOT NULL,
+                        recipe_id VARCHAR(64) NOT NULL,
+                        recipe_name VARCHAR(255) NULL,
+                        category VARCHAR(255) NULL,
+                        production_count INT NOT NULL DEFAULT 0,
+                        device_count INT NOT NULL DEFAULT 0,
+                        customer_count INT NOT NULL DEFAULT 0,
+                        max_power_w DECIMAL(12,2) NULL,
+                        max_power_kw DECIMAL(10,3) NULL,
+                        first_feed_time INT NULL,
+                        first_high_power_time INT NULL,
+                        initial_temperature DECIMAL(8,2) NULL,
+                        risk_score INT NOT NULL DEFAULT 0,
+                        risk_level VARCHAR(32) NOT NULL DEFAULT '无明显候选',
+                        risk_tags_json TEXT NULL,
+                        hit_rule_codes_json TEXT NULL,
+                        review_status VARCHAR(32) NOT NULL DEFAULT '未复核',
+                        review_note TEXT NULL,
+                        created_at DATETIME NOT NULL,
+                        updated_at DATETIME NOT NULL,
+                        UNIQUE KEY uniq_recipe_safety_summary(batch_id, recipe_id),
+                        INDEX idx_recipe_safety_summary_level(batch_id, risk_level),
+                        INDEX idx_recipe_safety_summary_score(batch_id, risk_score),
+                        INDEX idx_recipe_safety_summary_recipe(recipe_id)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_usage_cache (
+                        cache_key CHAR(40) PRIMARY KEY,
+                        recipe_id VARCHAR(64) NULL,
+                        recipe_name VARCHAR(255) NULL,
+                        days INT NOT NULL DEFAULT 180,
+                        match_status VARCHAR(64) NOT NULL,
+                        production_count INT NOT NULL DEFAULT 0,
+                        device_count INT NOT NULL DEFAULT 0,
+                        customer_count INT NOT NULL DEFAULT 0,
+                        result_json LONGTEXT NOT NULL,
+                        last_success_at DATETIME NULL,
+                        created_at DATETIME NOT NULL,
+                        updated_at DATETIME NOT NULL,
+                        expires_at DATETIME NOT NULL,
+                        INDEX idx_recipe_safety_usage_recipe(recipe_id),
+                        INDEX idx_recipe_safety_usage_status(match_status),
+                        INDEX idx_recipe_safety_usage_expires(expires_at)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_usage_index (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        recipe_key VARCHAR(160) NOT NULL,
+                        recipe_id VARCHAR(64) NULL,
+                        recipe_name VARCHAR(255) NULL,
+                        days INT NOT NULL DEFAULT 180,
+                        sn VARCHAR(64) NOT NULL,
+                        company_id BIGINT NULL,
+                        customer_name VARCHAR(255) NULL,
+                        region VARCHAR(255) NULL,
+                        version VARCHAR(255) NULL,
+                        production_count INT NOT NULL DEFAULT 0,
+                        first_time DATETIME NULL,
+                        last_time DATETIME NULL,
+                        avg_duration_seconds DECIMAL(10,1) NULL,
+                        max_pot_temp DECIMAL(8,2) NULL,
+                        data_source VARCHAR(64) NOT NULL DEFAULT 'source_db',
+                        updated_at DATETIME NOT NULL,
+                        UNIQUE KEY uniq_recipe_safety_usage_index(recipe_key, days, sn),
+                        INDEX idx_recipe_safety_usage_index_recipe(recipe_id, recipe_name),
+                        INDEX idx_recipe_safety_usage_index_sn(sn, last_time),
+                        INDEX idx_recipe_safety_usage_index_customer(company_id, customer_name),
+                        INDEX idx_recipe_safety_usage_index_updated(updated_at)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_usage_prewarm_tasks (
+                        task_id CHAR(36) PRIMARY KEY,
+                        status VARCHAR(32) NOT NULL DEFAULT 'queued',
+                        created_by VARCHAR(64) NULL,
+                        created_at DATETIME NOT NULL,
+                        updated_at DATETIME NOT NULL,
+                        started_at DATETIME NULL,
+                        finished_at DATETIME NULL,
+                        current_stage VARCHAR(120) NULL,
+                        current_recipe_id VARCHAR(64) NULL,
+                        current_recipe_name VARCHAR(255) NULL,
+                        days INT NOT NULL DEFAULT 180,
+                        force_refresh TINYINT NOT NULL DEFAULT 0,
+                        filters_json TEXT NULL,
+                        total_count INT NOT NULL DEFAULT 0,
+                        processed INT NOT NULL DEFAULT 0,
+                        succeeded INT NOT NULL DEFAULT 0,
+                        skipped INT NOT NULL DEFAULT 0,
+                        failed INT NOT NULL DEFAULT 0,
+                        last_error TEXT NULL,
+                        INDEX idx_recipe_safety_prewarm_status(status, updated_at),
+                        INDEX idx_recipe_safety_prewarm_creator(created_by, created_at)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recipe_safety_usage_prewarm_items (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        task_id CHAR(36) NOT NULL,
+                        item_index INT NOT NULL,
+                        recipe_id VARCHAR(64) NULL,
+                        recipe_name VARCHAR(255) NULL,
+                        risk_level VARCHAR(32) NULL,
+                        risk_score INT NOT NULL DEFAULT 0,
+                        cached TINYINT NOT NULL DEFAULT 0,
+                        cached_production_count INT NOT NULL DEFAULT 0,
+                        status VARCHAR(32) NOT NULL DEFAULT 'queued',
+                        match_status VARCHAR(64) NULL,
+                        production_count INT NOT NULL DEFAULT 0,
+                        device_count INT NOT NULL DEFAULT 0,
+                        customer_count INT NOT NULL DEFAULT 0,
+                        error_message TEXT NULL,
+                        created_at DATETIME NOT NULL,
+                        updated_at DATETIME NOT NULL,
+                        UNIQUE KEY uniq_recipe_safety_prewarm_item(task_id, item_index),
+                        INDEX idx_recipe_safety_prewarm_item_status(task_id, status),
+                        INDEX idx_recipe_safety_prewarm_item_recipe(recipe_id)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """)
             conn.commit()
@@ -1659,6 +1987,63 @@ def lifecycle_status_value(remote_status, download_status, unzip_status, parse_s
         return f'remote_{remote_status}'
     return 'remote_available'
 
+LIFECYCLE_STAGE_RANKS = {
+    'download_status': {
+        'not_started': 0,
+        'skipped': 0,
+        'download_failed': 1,
+        'download_timeout': 1,
+        'file_too_large': 1,
+        'queued': 2,
+        'downloading': 3,
+        'downloaded': 4,
+    },
+    'unzip_status': {
+        'not_started': 0,
+        'skipped': 0,
+        'not_zip': 1,
+        'zip_corrupted': 1,
+        'unzip_failed': 1,
+        'queued': 2,
+        'unzipping': 3,
+        'unzipped': 4,
+    },
+    'parse_status': {
+        'not_started': 0,
+        'skipped': 0,
+        'parse_failed': 1,
+        'key_log_missing': 1,
+        'no_time_range': 1,
+        'no_internal_session': 1,
+        'no_production_match': 1,
+        'no_temperature_data': 1,
+        'queued': 2,
+        'parsing': 3,
+        'partial_success': 4,
+        'parsed': 5,
+    },
+    'storage_status': {
+        'not_stored': 0,
+        'store_failed': 1,
+        'storing': 2,
+        'partial_stored': 3,
+        'stored': 4,
+        'superseded': 4,
+    },
+}
+
+def lifecycle_stage_rank(field, status):
+    return LIFECYCLE_STAGE_RANKS.get(field, {}).get(status or '', 0)
+
+def protect_lifecycle_stage(field, current, proposed, allow_stage_regression=False):
+    if allow_stage_regression or not current or proposed is None:
+        return proposed
+    current_rank = lifecycle_stage_rank(field, current)
+    proposed_rank = lifecycle_stage_rank(field, proposed)
+    if current_rank > proposed_rank:
+        return current
+    return proposed
+
 def analytics_ui_status(download_status, parse_status, storage_status, unzip_status='not_started', remote_status='available'):
     lifecycle = lifecycle_status_value(remote_status, download_status, unzip_status, parse_status, storage_status)
     labels = {
@@ -1764,6 +2149,7 @@ def set_log_package_lifecycle(
     error_message=None,
     suggested_action=None,
     extra=None,
+    allow_stage_regression=False,
 ):
     if not ensure_analytics_db():
         return
@@ -1776,10 +2162,30 @@ def set_log_package_lifecycle(
     ) or {}
     values = {
         'remote_status': remote_status or existing.get('remote_status') or 'available',
-        'download_status': download_status or existing.get('download_status') or 'not_started',
-        'unzip_status': unzip_status or existing.get('unzip_status') or 'not_started',
-        'parse_status': parse_status or existing.get('parse_status') or 'not_started',
-        'storage_status': storage_status or existing.get('storage_status') or 'not_stored',
+        'download_status': protect_lifecycle_stage(
+            'download_status',
+            existing.get('download_status'),
+            download_status if download_status is not None else (existing.get('download_status') or 'not_started'),
+            allow_stage_regression=allow_stage_regression,
+        ),
+        'unzip_status': protect_lifecycle_stage(
+            'unzip_status',
+            existing.get('unzip_status'),
+            unzip_status if unzip_status is not None else (existing.get('unzip_status') or 'not_started'),
+            allow_stage_regression=allow_stage_regression,
+        ),
+        'parse_status': protect_lifecycle_stage(
+            'parse_status',
+            existing.get('parse_status'),
+            parse_status if parse_status is not None else (existing.get('parse_status') or 'not_started'),
+            allow_stage_regression=allow_stage_regression,
+        ),
+        'storage_status': protect_lifecycle_stage(
+            'storage_status',
+            existing.get('storage_status'),
+            storage_status if storage_status is not None else (existing.get('storage_status') or 'not_stored'),
+            allow_stage_regression=allow_stage_regression,
+        ),
     }
     lifecycle = lifecycle_status_value(**values)
     ui_status = analytics_ui_status(
@@ -2162,7 +2568,7 @@ def read_cook_temperature_from_db(sn, file_id):
         return None
     job_rows = fetch_all(
         """
-        SELECT payload_json FROM cook_jobs
+        SELECT id, machine_log_id, payload_json FROM cook_jobs
         WHERE sn=%s AND source_file_id=%s
         ORDER BY cook_start_time ASC, id ASC
         """,
@@ -2171,7 +2577,15 @@ def read_cook_temperature_from_db(sn, file_id):
     cooks = []
     for row in job_rows:
         try:
-            cooks.append(json.loads(row.get('payload_json') or '{}'))
+            payload = json.loads(row.get('payload_json') or '{}')
+            local_job_id = int(row.get('id') or 0)
+            cook = payload.setdefault('cook', {})
+            if local_job_id:
+                payload['_structured_job_id'] = local_job_id
+                cook['structured_job_id'] = local_job_id
+            if row.get('machine_log_id') is not None:
+                cook.setdefault('machine_log_id', row.get('machine_log_id'))
+            cooks.append(payload)
         except Exception:
             continue
     if not cooks:
@@ -2216,6 +2630,90 @@ def read_cook_temperature_from_db(sn, file_id):
             'cache_key': f'db:{sn}:{file_id}',
         },
     }
+
+def read_structured_cook_job_workspace_payload(sn, file_row, job_id):
+    if job_id is None or not ensure_analytics_db():
+        return None
+    try:
+        local_job_id = int(job_id)
+    except Exception:
+        return None
+    source_file_id = int(file_row.get('id') or 0)
+    row = fetch_one(
+        """
+        SELECT cj.id, cj.source_file_id, cj.machine_log_id, cj.recipe_id, cj.recipe_name,
+               cj.cook_start_time, cj.cook_end_time, cj.duration_seconds, cj.payload_json, cj.updated_at,
+               lp.file_name, lp.file_size_mb, lp.remote_create_time, lp.log_start_time, lp.log_end_time,
+               lp.cook_count, lp.sample_count, lp.parse_version, lp.parsed_at, lp.stored_at,
+               lp.storage_status, lp.parse_status
+        FROM cook_jobs cj
+        LEFT JOIN device_log_packages lp
+          ON lp.sn=cj.sn AND lp.source_file_id=cj.source_file_id
+        WHERE cj.sn=%s AND cj.id=%s AND cj.source_file_id=%s
+        LIMIT 1
+        """,
+        (sn, local_job_id, source_file_id),
+    )
+    if not row:
+        return None
+    try:
+        selected = json.loads(row.get('payload_json') or '{}')
+    except Exception:
+        return None
+    cook = selected.setdefault('cook', {})
+    source_cook_id = cook.get('id') or row.get('machine_log_id')
+    selected['_structured_job_id'] = local_job_id
+    cook['structured_job_id'] = local_job_id
+    cook['source_cook_id'] = source_cook_id
+    cook['machine_log_id'] = row.get('machine_log_id') or source_cook_id
+    cook['id'] = source_cook_id
+    cook.setdefault('recipe_id', row.get('recipe_id'))
+    cook.setdefault('recipe_name', row.get('recipe_name'))
+    cook.setdefault('start_time', row.get('cook_start_time'))
+    cook.setdefault('end_time_calc', row.get('cook_end_time'))
+    cook.setdefault('duration_seconds', row.get('duration_seconds'))
+    coverage_start = row.get('log_start_time') or row.get('cook_start_time')
+    coverage_end = row.get('log_end_time') or row.get('cook_end_time')
+    analysis = {
+        'sn': sn,
+        'file': {
+            'id': source_file_id,
+            'file_name': row.get('file_name') or file_row.get('file_name'),
+            'create_time': row.get('remote_create_time') or file_row.get('create_time'),
+            'file_length': row.get('file_size_mb') or file_row.get('file_length'),
+        },
+        'coverage': {
+            'start': coverage_start,
+            'end': coverage_end,
+            'sample_count': int(row.get('sample_count') or 0),
+            'android_sample_count': None,
+            'temperature_log_sample_count': None,
+            'android_file_count': None,
+            'temperature_file_count': None,
+            'android_files': [],
+            'temperature_files': [],
+            'temperature_unit': '来自本地结构化作业库：点击生产条目时优先复用该条作业 payload，再补充原始日志证据。',
+            'newer_production_not_covered': False,
+            'latest_production_time': None,
+            'source_summary': [],
+        },
+        'cook_count': int(row.get('cook_count') or 1),
+        'cooks': [selected],
+        'cook': cook,
+        'summary': selected.get('summary') or {},
+        'steps': selected.get('steps') or [],
+        'main_board_actions': selected.get('main_board_actions') or [],
+        'series': selected.get('series') or [],
+        'cache': {
+            'hit': True,
+            'database': True,
+            'single_job_payload': True,
+            'created_at': time.time(),
+            'ttl_seconds': COOK_TEMPERATURE_CACHE_TTL_SECONDS,
+            'cache_key': f'cook_job:{sn}:{source_file_id}:{local_job_id}',
+        },
+    }
+    return {'selected': selected, 'analysis': analysis}
 
 def persist_cook_temperature_result(result):
     if not result or not ensure_analytics_db():
@@ -2314,6 +2812,10 @@ def persist_cook_temperature_result(result):
             """,
             powers,
         )
+    try:
+        refresh_recipe_usage_daily_local_for_file(sn, file_id)
+    except Exception as exc:
+        print(f"recipe usage daily refresh failed: {exc}")
     mark_log_package_status(sn, file_id, result=result)
     return True
 
@@ -2713,7 +3215,7 @@ def queue_recent_log_packages_for_device(sn, limit=3):
         FROM device_log_packages
         WHERE sn=%s
           AND remote_status='available'
-          AND storage_status != 'stored'
+          AND storage_status NOT IN ('stored','partial_stored')
           AND parse_status IN ('not_started','parse_failed','no_temperature_data')
           AND file_size_mb > 0
           AND file_size_mb <= 50
@@ -2730,7 +3232,7 @@ def queue_recent_log_packages_for_device(sn, limit=3):
             SET download_status=CASE WHEN download_status='downloaded' THEN download_status ELSE 'queued' END,
                 unzip_status=CASE WHEN unzip_status='unzipped' THEN unzip_status ELSE 'queued' END,
                 parse_status='queued', lifecycle_status='queued', ui_status='等待解析', updated_at=%s
-            WHERE sn=%s AND source_file_id=%s AND storage_status!='stored'
+            WHERE sn=%s AND source_file_id=%s AND storage_status NOT IN ('stored','partial_stored')
             """,
             (now, sn, int(row['source_file_id'])),
         )
@@ -2779,7 +3281,8 @@ def lifecycle_package_rows(sn, start, end, status='', limit=500):
             row.get('remote_status') or 'available',
         )
         if status and row['lifecycle_status'] != status:
-            continue
+            if not (status == 'partial_success' and row['lifecycle_status'] == 'partial_stored'):
+                continue
         normalized.append(row)
         if len(normalized) >= requested_limit:
             break
@@ -2900,8 +3403,9 @@ def process_log_lifecycle_task(task_id):
                 (sn, file_id),
             ) or {}
             mode = task.get('mode') or 'missing_only'
-            if package.get('storage_status') == 'stored' and mode == 'missing_only':
-                finish_task_item(task_id, file_id, 'completed', reused_from='structured_db')
+            if package.get('storage_status') in ('stored', 'partial_stored') and mode == 'missing_only':
+                reused = 'structured_db' if package.get('storage_status') == 'stored' else 'internal_sessions'
+                finish_task_item(task_id, file_id, 'completed', reused_from=reused)
                 update_lifecycle_task_counts(task_id)
                 continue
             if (
@@ -2937,46 +3441,19 @@ def process_log_lifecycle_task(task_id):
             except HTTPException as exc:
                 message = str(exc.detail)
                 if exc.status_code == 404 and ('DB 未匹配' in message or '生产记录' in message):
-                    file_row = fetch_log_package_source_row(sn, file_id)
-                    diagnostics = build_log_package_diagnostics(file_row) if file_row else {}
-                    if diagnostics:
-                        save_cached_log_package_diagnostics(file_id, diagnostics)
-                    sessions = diagnostics.get('internal_sessions') or []
-                    if sessions:
-                        set_log_package_lifecycle(
-                            sn, file_id, parse_status='partial_success', storage_status='partial_stored',
-                            error_stage='db_match', error_code='no_production_match',
-                            error_message='DB 未匹配，但日志内已识别作业片段。',
-                            extra={
-                                'event_count': sum(int(row.get('event_count') or 0) for row in sessions),
-                                'job_count': len(sessions),
-                                'max_pot_temp': diagnostics.get('max_temperature'),
-                                'max_power_w': diagnostics.get('max_power_w'),
-                                'log_start_time': to_mysql_dt(diagnostics.get('log_time_start')),
-                                'log_end_time': to_mysql_dt(diagnostics.get('log_time_end')),
-                                'last_parse_at': datetime.now().replace(microsecond=0),
-                            },
-                        )
+                    outcome = mark_no_db_match_from_log_diagnostics(sn, file_id, fallback_message=message)
+                    if outcome.get('status') == 'partial':
                         finish_task_item(
                             task_id, file_id, 'partial', reused_from='internal_sessions',
-                            error_stage='db_match', error_code='no_production_match',
-                            error_message='DB 未匹配，但日志内有可复核作业片段。',
-                            suggested_action='进入日志内部作业详情复核；无需重复下载。',
+                            error_stage=outcome.get('error_stage'), error_code=outcome.get('error_code'),
+                            error_message=outcome.get('error_message'),
+                            suggested_action=outcome.get('suggested_action'),
                         )
                     else:
-                        record_log_package_failure(
-                            sn,
-                            file_id,
-                            'parse',
-                            diagnostics.get('diagnosis_code') or 'no_internal_session',
-                            diagnostics.get('diagnosis_message') or message,
-                            diagnostics.get('suggested_action'),
-                        )
                         finish_task_item(
-                            task_id, file_id, 'failed', error_stage='parse',
-                            error_code=diagnostics.get('diagnosis_code') or 'no_internal_session',
-                            error_message=diagnostics.get('diagnosis_message') or message,
-                            suggested_action=diagnostics.get('suggested_action'),
+                            task_id, file_id, 'failed', error_stage=outcome.get('error_stage'),
+                            error_code=outcome.get('error_code'), error_message=outcome.get('error_message'),
+                            suggested_action=outcome.get('suggested_action'),
                         )
                 else:
                     package = fetch_one(
@@ -3044,7 +3521,67 @@ def kick_log_lifecycle_task(task_id):
         thread.start()
         return True
 
+def recover_stale_log_parse_tasks(sn=None):
+    if not ensure_analytics_db():
+        return 0
+    sn_sql = ''
+    args = [LOG_PARSE_TASK_STALE_MINUTES]
+    if sn:
+        sn_sql = 'AND sn=%s'
+        args.append(sn)
+    stale_tasks = fetch_all(
+        f"""
+        SELECT task_id
+        FROM log_parse_tasks
+        WHERE status IN ('queued','running')
+          AND TIMESTAMPDIFF(MINUTE, updated_at, NOW()) >= %s
+          {sn_sql}
+        """,
+        tuple(args),
+    )
+    if not stale_tasks:
+        return 0
+    now = datetime.now().replace(microsecond=0)
+    task_ids = [row['task_id'] for row in stale_tasks]
+    placeholders = ','.join(['%s'] * len(task_ids))
+    execute_local(
+        f"""
+        UPDATE log_parse_task_items
+        SET status='failed',
+            current_stage='任务中断或超时',
+            error_stage='parse',
+            error_code='task_stale',
+            error_message='后台解析任务长时间没有心跳，已自动释放；请重新提交。',
+            suggested_action='从失败阶段重试，或先查看包体诊断确认日志包是否有效。',
+            finished_at=%s,
+            updated_at=%s
+        WHERE task_id IN ({placeholders})
+          AND status IN ('queued','running')
+        """,
+        tuple([now, now] + task_ids),
+    )
+    execute_local(
+        f"""
+        UPDATE log_parse_tasks
+        SET status='failed',
+            current_stage='任务中断或超时',
+            current_file_id=NULL,
+            error_message='后台解析任务长时间没有心跳，已自动释放；请重新提交。',
+            finished_at=%s,
+            updated_at=%s
+        WHERE task_id IN ({placeholders})
+          AND status IN ('queued','running')
+        """,
+        tuple([now, now] + task_ids),
+    )
+    with LOG_PARSE_TASK_WORKERS_LOCK:
+        for task_id in task_ids:
+            LOG_PARSE_TASK_WORKERS.pop(task_id, None)
+    return len(task_ids)
+
 def create_log_lifecycle_task(sn, start, end, mode, max_packages, username):
+    recover_stale_log_parse_tasks(sn)
+    recover_stale_parsing_packages(sn)
     active = fetch_one(
         """
         SELECT task_id FROM log_parse_tasks
@@ -3067,7 +3604,7 @@ def create_log_lifecycle_task(sn, start, end, mode, max_packages, username):
         if row.get('file_size_bytes') and int(row['file_size_bytes']) > MAX_LOG_ANALYSIS_DOWNLOAD_MB * 1024 * 1024:
             continue
         if mode == 'missing_only':
-            if row.get('storage_status') == 'stored':
+            if row.get('storage_status') in ('stored', 'partial_stored'):
                 continue
             if row.get('parse_status') in ('queued', 'parsing'):
                 continue
@@ -3114,6 +3651,8 @@ def create_log_lifecycle_task(sn, start, end, mode, max_packages, username):
     return lifecycle_task_payload(task_id), True
 
 def lifecycle_summary_payload(sn, start, end, status='', limit=500):
+    recover_stale_log_parse_tasks(sn)
+    recover_stale_parsing_packages(sn)
     rows = lifecycle_package_rows(sn, start, end, status=status, limit=limit)
     counts = Counter(row.get('lifecycle_status') or 'unknown' for row in rows)
     total = len(rows)
@@ -3447,11 +3986,14 @@ def recover_stale_parsing_packages(sn=None):
         f"""
         UPDATE device_log_packages
         SET parse_status='parse_failed',
+            error_stage='parse',
+            error_code='parse_stale',
             ui_status='解析失败',
             error_message=COALESCE(error_message, '解析任务中断或超时，已自动释放；可重新排队或手动解析。'),
+            suggested_action=COALESCE(suggested_action, '从失败阶段重试，或先查看包体诊断确认日志包是否有效。'),
             updated_at=%s
         WHERE parse_status='parsing'
-          AND storage_status!='stored'
+          AND storage_status NOT IN ('stored','partial_stored')
           AND (
               (last_attempt_at IS NOT NULL AND TIMESTAMPDIFF(MINUTE, last_attempt_at, NOW()) >= %s)
               OR TIMESTAMPDIFF(MINUTE, updated_at, NOW()) >= %s
@@ -3486,45 +4028,109 @@ def download_log_zip(url):
                 raise HTTPException(status_code=413, detail=f"Log file exceeds {MAX_LOG_ANALYSIS_DOWNLOAD_MB}MB analysis limit")
     return bytes(data)
 
+class _SafeZipRejection(zipfile.BadZipFile):
+    """Stable, path-free rejection for unsafe or malformed ZIP input."""
+
+
+_SAFE_ZIP_ERROR_INVALID = 'Invalid ZIP archive'
+_SAFE_ZIP_ERROR_PATH = 'Unsafe ZIP member path'
+_SAFE_ZIP_ERROR_MEMBER_COUNT = 'ZIP member count limit exceeded'
+_SAFE_ZIP_ERROR_MEMBER_SIZE = 'ZIP member size limit exceeded'
+_SAFE_ZIP_ERROR_TOTAL_SIZE = 'ZIP total size limit exceeded'
+_SAFE_ZIP_ERROR_COMPRESSION_RATIO = 'ZIP compression ratio limit exceeded'
+_SAFE_ZIP_ERROR_EXTRACTION = 'ZIP extraction failed'
+
+
 def safe_extract_zip(zip_path, destination):
+    import shutil
+
     destination = Path(destination)
     temp_destination = destination.with_name(f"{destination.name}.part")
-    if temp_destination.exists():
-        import shutil
-        shutil.rmtree(temp_destination, ignore_errors=True)
-    temp_destination.mkdir(parents=True, exist_ok=True)
     detected_kinds = set()
     file_count = 0
     try:
+        if temp_destination.exists():
+            shutil.rmtree(temp_destination, ignore_errors=True)
+        temp_destination.mkdir(parents=True, exist_ok=False)
+
         with zipfile.ZipFile(zip_path) as zf:
-            bad_member = zf.testzip()
-            if bad_member:
-                raise zipfile.BadZipFile(f'CRC error: {bad_member}')
+            members = zf.infolist()
+            if len(members) > MAX_LOG_ZIP_MEMBERS:
+                raise _SafeZipRejection(_SAFE_ZIP_ERROR_MEMBER_COUNT)
+
             root = temp_destination.resolve()
-            for info in zf.infolist():
+            declared_total = 0
+            validated_members = []
+            for info in members:
                 if info.is_dir():
+                    validated_members.append((info, None))
                     continue
+
+                if info.file_size < 0 or info.compress_size < 0:
+                    raise _SafeZipRejection(_SAFE_ZIP_ERROR_INVALID)
+                if info.file_size > MAX_LOG_ZIP_MEMBER_BYTES:
+                    raise _SafeZipRejection(_SAFE_ZIP_ERROR_MEMBER_SIZE)
+                declared_total += info.file_size
+                if declared_total > MAX_LOG_ZIP_TOTAL_BYTES:
+                    raise _SafeZipRejection(_SAFE_ZIP_ERROR_TOTAL_SIZE)
+                if (
+                    info.file_size
+                    and (
+                        not info.compress_size
+                        or info.file_size > MAX_LOG_ZIP_COMPRESSION_RATIO * info.compress_size
+                    )
+                ):
+                    raise _SafeZipRejection(_SAFE_ZIP_ERROR_COMPRESSION_RATIO)
+
                 member_name = info.filename.replace('\\', '/').lstrip('/')
                 member_parts = [part for part in member_name.split('/') if part not in ('', '.')]
                 if not member_parts or '..' in member_parts or ':' in member_parts[0]:
-                    raise zipfile.BadZipFile('Unsafe ZIP member path')
+                    raise _SafeZipRejection(_SAFE_ZIP_ERROR_PATH)
                 relative_path = Path(*member_parts)
                 target = (temp_destination / relative_path).resolve()
                 if root not in target.parents:
-                    raise zipfile.BadZipFile('Unsafe ZIP member path')
+                    raise _SafeZipRejection(_SAFE_ZIP_ERROR_PATH)
+                validated_members.append((info, relative_path))
+
+            processed_members = 0
+            actual_total = 0
+            for info, relative_path in validated_members:
+                processed_members += 1
+                if processed_members > MAX_LOG_ZIP_MEMBERS:
+                    raise _SafeZipRejection(_SAFE_ZIP_ERROR_MEMBER_COUNT)
+                if relative_path is None:
+                    continue
+
+                target = (temp_destination / relative_path).resolve()
                 target.parent.mkdir(parents=True, exist_ok=True)
+                member_total = 0
                 with zf.open(info) as source, target.open('wb') as output:
                     while True:
                         chunk = source.read(1024 * 512)
                         if not chunk:
                             break
+                        next_member_total = member_total + len(chunk)
+                        next_actual_total = actual_total + len(chunk)
+                        if next_member_total > MAX_LOG_ZIP_MEMBER_BYTES:
+                            raise _SafeZipRejection(_SAFE_ZIP_ERROR_MEMBER_SIZE)
+                        if next_actual_total > MAX_LOG_ZIP_TOTAL_BYTES:
+                            raise _SafeZipRejection(_SAFE_ZIP_ERROR_TOTAL_SIZE)
+                        if (
+                            next_member_total
+                            and (
+                                not info.compress_size
+                                or next_member_total > MAX_LOG_ZIP_COMPRESSION_RATIO * info.compress_size
+                            )
+                        ):
+                            raise _SafeZipRejection(_SAFE_ZIP_ERROR_COMPRESSION_RATIO)
                         output.write(chunk)
+                        member_total = next_member_total
+                        actual_total = next_actual_total
                 file_count += 1
                 kind = classify_log_file(Path(info.filename).name)
                 if kind != 'other':
                     detected_kinds.add(kind)
         if destination.exists():
-            import shutil
             shutil.rmtree(destination, ignore_errors=True)
         temp_destination.rename(destination)
         return {
@@ -3532,10 +4138,18 @@ def safe_extract_zip(zip_path, destination):
             'file_count': file_count,
             'detected_log_kinds': sorted(detected_kinds),
         }
-    except Exception:
-        import shutil
+    except _SafeZipRejection:
         shutil.rmtree(temp_destination, ignore_errors=True)
         raise
+    except (zipfile.BadZipFile, EOFError, RuntimeError, ValueError, NotImplementedError):
+        shutil.rmtree(temp_destination, ignore_errors=True)
+        raise _SafeZipRejection(_SAFE_ZIP_ERROR_INVALID) from None
+    except OSError:
+        shutil.rmtree(temp_destination, ignore_errors=True)
+        raise RuntimeError(_SAFE_ZIP_ERROR_EXTRACTION) from None
+    except Exception:
+        shutil.rmtree(temp_destination, ignore_errors=True)
+        raise RuntimeError(_SAFE_ZIP_ERROR_EXTRACTION) from None
 
 def fetch_log_package_source_row(sn, file_id):
     return fetch_one(
@@ -3562,6 +4176,7 @@ def ensure_log_package_downloaded(file_row, force=False):
             sn, file_id, remote_status='deleted', download_status='skipped',
             unzip_status='skipped', parse_status='skipped',
             error_stage='download', error_code='cos_deleted', error_message='COS 文件已删除。',
+            allow_stage_regression=force,
         )
         raise HTTPException(status_code=410, detail='Log file has been deleted from COS')
     if not file_row.get('url'):
@@ -3569,6 +4184,7 @@ def ensure_log_package_downloaded(file_row, force=False):
             sn, file_id, remote_status='url_missing', download_status='download_failed',
             unzip_status='skipped', parse_status='skipped',
             error_stage='download', error_code='cos_url_missing', error_message='日志包没有可用下载地址。',
+            allow_stage_regression=force,
         )
         raise HTTPException(status_code=404, detail='Log file URL missing')
     if expected_size and expected_size > MAX_LOG_ANALYSIS_DOWNLOAD_MB * 1024 * 1024:
@@ -3577,9 +4193,13 @@ def ensure_log_package_downloaded(file_row, force=False):
             unzip_status='skipped', parse_status='skipped',
             error_stage='download', error_code='file_too_large',
             error_message=f'日志包超过 {MAX_LOG_ANALYSIS_DOWNLOAD_MB}MB 保护上限。',
+            allow_stage_regression=force,
         )
         raise HTTPException(status_code=413, detail=f'Log file exceeds {MAX_LOG_ANALYSIS_DOWNLOAD_MB}MB analysis limit')
-    set_log_package_lifecycle(sn, file_id, remote_status='available', download_status='downloading')
+    set_log_package_lifecycle(
+        sn, file_id, remote_status='available', download_status='downloading',
+        allow_stage_regression=force,
+    )
     part_path = zip_path.with_suffix('.zip.part')
     try:
         payload = download_log_zip(file_row['url'])
@@ -3611,6 +4231,7 @@ def ensure_log_package_downloaded(file_row, force=False):
             unzip_status='skipped', parse_status='skipped',
             error_stage='download', error_code=code, error_message=str(getattr(exc, 'detail', exc))[:500],
             extra={'retry_count': retry_count, 'next_retry_at': next_retry},
+            allow_stage_regression=force,
         )
         raise
 
@@ -3634,7 +4255,7 @@ def ensure_log_package_unzipped(file_row, zip_path, force=False):
             return unzip_dir, manifest, 'unzip_cache'
         except Exception:
             pass
-    set_log_package_lifecycle(sn, file_id, unzip_status='unzipping')
+    set_log_package_lifecycle(sn, file_id, unzip_status='unzipping', allow_stage_regression=force)
     try:
         manifest = safe_extract_zip(zip_path, unzip_dir)
         manifest_path = unzip_dir / '.manifest.json'
@@ -3655,12 +4276,14 @@ def ensure_log_package_unzipped(file_row, zip_path, force=False):
         set_log_package_lifecycle(
             sn, file_id, unzip_status='zip_corrupted', parse_status='skipped',
             error_stage='unzip', error_code='zip_corrupted', error_message=str(exc)[:500],
+            allow_stage_regression=force,
         )
         raise HTTPException(status_code=400, detail='Downloaded log file is not a valid zip')
     except Exception as exc:
         set_log_package_lifecycle(
             sn, file_id, unzip_status='unzip_failed', parse_status='skipped',
             error_stage='unzip', error_code='unzip_failed', error_message=str(exc)[:500],
+            allow_stage_regression=force,
         )
         raise
 
@@ -4802,7 +5425,30 @@ def recipe_step_action_label(step):
     except Exception:
         type_value = 0
     commands = str(step.get('commands') or '').strip()
-    return commands or type_map.get(type_value, f"步骤{type_value}")
+    if commands:
+        return commands
+    control_parts = []
+    try:
+        power = float(step.get('power') or 0)
+    except Exception:
+        power = 0
+    try:
+        speed = float(step.get('speed') or 0)
+    except Exception:
+        speed = 0
+    position = step.get('position')
+    if abs(power) > 0:
+        kw = power / 1000 if abs(power) > 100 else power
+        control_parts.append(f"功率 {kw:.1f}kW")
+    if abs(speed) > 0:
+        control_parts.append(f"转速 {speed:g}")
+    if position is not None and str(position).strip() != '':
+        control_parts.append(f"锅位 {position}")
+    if type_value == 3 and control_parts:
+        base = '升温/火力控制' if abs(power) > 0 else '锅体控制'
+    else:
+        base = type_map.get(type_value, f"步骤{type_value}")
+    return ' · '.join([base, *control_parts])
 
 def get_cook_window(cook_log):
     duration = int(cook_log.get('duration_seconds') or 0)
@@ -5120,6 +5766,7 @@ def build_cook_temperature_analysis(sn, file_id=None, force_refresh=False, force
             'detected_log_kinds': ','.join(unzip_manifest.get('detected_log_kinds') or []),
             'detected_file_count': int(unzip_manifest.get('file_count') or 0),
         },
+        allow_stage_regression=force_refresh or force_redownload,
     )
     zip_bytes = zip_path.read_bytes()
     try:
@@ -5272,6 +5919,7 @@ def build_cook_temperature_analysis(sn, file_id=None, force_refresh=False, force
             'last_parse_at': datetime.now().replace(microsecond=0),
             'parse_version': COOK_TEMPERATURE_CACHE_VERSION,
         },
+        allow_stage_regression=force_refresh or force_redownload,
     )
     try:
         persist_cook_temperature_result(result)
@@ -5955,6 +6603,446 @@ def build_log_package_diagnostics(file_row, target_job_time=None):
     result['failure_reason'] = None if result.get('diagnosis_level') == 'ok' else result.get('diagnosis_code')
     return result
 
+def mark_no_db_match_from_log_diagnostics(sn, file_id, diagnostics=None, fallback_message=''):
+    file_id = int(file_id)
+    if diagnostics is None:
+        file_row = fetch_log_package_source_row(sn, file_id)
+        diagnostics = build_log_package_diagnostics(file_row) if file_row else {}
+    if diagnostics:
+        save_cached_log_package_diagnostics(file_id, diagnostics)
+    sessions = diagnostics.get('internal_sessions') or []
+    message = diagnostics.get('diagnosis_message') or fallback_message or 'DB 未匹配到生产记录。'
+    suggested = diagnostics.get('suggested_action') or '查看日志包诊断，并核对 DB 漏记、时区或设备时钟。'
+    code = diagnostics.get('diagnosis_code') or 'no_internal_session'
+    if sessions:
+        now = datetime.now().replace(microsecond=0)
+        set_log_package_lifecycle(
+            sn,
+            file_id,
+            parse_status='partial_success',
+            storage_status='partial_stored',
+            error_stage='db_match',
+            error_code=code,
+            error_message=message,
+            suggested_action=suggested,
+            extra={
+                'event_count': sum(int(row.get('event_count') or 0) for row in sessions),
+                'job_count': len(sessions),
+                'max_pot_temp': diagnostics.get('max_temperature'),
+                'max_power_w': diagnostics.get('max_power_w'),
+                'log_start_time': to_mysql_dt(diagnostics.get('log_time_start')),
+                'log_end_time': to_mysql_dt(diagnostics.get('log_time_end')),
+                'last_parse_at': now,
+                'parsed_at': now,
+                'retry_count': 0,
+                'next_retry_at': None,
+            },
+        )
+        return {
+            'status': 'partial',
+            'error_stage': 'db_match',
+            'error_code': code,
+            'error_message': message,
+            'suggested_action': suggested,
+            'diagnostics': diagnostics,
+        }
+    record_log_package_failure(sn, file_id, 'parse', code, message, suggested)
+    return {
+        'status': 'failed',
+        'error_stage': 'parse',
+        'error_code': code,
+        'error_message': message,
+        'suggested_action': suggested,
+        'diagnostics': diagnostics,
+    }
+
+def relative_path_label(path, root):
+    try:
+        return str(Path(path).relative_to(root))
+    except Exception:
+        return Path(path).name
+
+def raw_window_power_kw(value):
+    if value is None:
+        return None
+    try:
+        return round(float(value) / 1000.0, 3)
+    except Exception:
+        return None
+
+def build_raw_job_log_window(file_row, cook_start, cook_end, before_seconds=None, max_lines=None):
+    start_time = to_mysql_dt(cook_start)
+    end_time = to_mysql_dt(cook_end)
+    before_seconds = RAW_JOB_LOG_WINDOW_BEFORE_SECONDS if before_seconds is None else int(before_seconds)
+    max_lines = RAW_JOB_LOG_WINDOW_MAX_LINES if max_lines is None else int(max_lines)
+    payload = {
+        'available': False,
+        'window_start': None,
+        'window_end': None,
+        'cook_start': start_time.isoformat(sep=' ') if start_time else None,
+        'cook_end': end_time.isoformat(sep=' ') if end_time else None,
+        'before_seconds': before_seconds,
+        'line_count': 0,
+        'important_line_count': 0,
+        'max_lines': max_lines,
+        'scan_timeout_seconds': RAW_JOB_LOG_WINDOW_TIMEOUT_SECONDS,
+        'truncated': False,
+        'source_counts': {},
+        'event_counts': {},
+        'files': [],
+        'lines': [],
+        'error': None,
+    }
+    if not start_time or not end_time:
+        payload['error'] = 'selected_job_time_missing'
+        return payload
+    window_start = start_time - timedelta(seconds=max(0, before_seconds))
+    window_end = end_time
+    payload['window_start'] = window_start.isoformat(sep=' ')
+    payload['window_end'] = window_end.isoformat(sep=' ')
+    try:
+        zip_path, _ = ensure_log_package_downloaded(file_row, force=False)
+        unzip_dir, _, _ = ensure_log_package_unzipped(file_row, zip_path, force=False)
+    except HTTPException as exc:
+        payload['error'] = str(getattr(exc, 'detail', exc))
+        return payload
+    except Exception as exc:
+        payload['error'] = str(exc)[:300]
+        return payload
+
+    rows = []
+    deadline_at = time.monotonic() + max(1.0, RAW_JOB_LOG_WINDOW_TIMEOUT_SECONDS)
+    scan_timed_out = False
+    tracked_files = [
+        path for path in sorted(Path(unzip_dir).rglob('*'))
+        if path.is_file() and classify_log_file(path.name) in ('android_app', 'temperature')
+    ]
+    for path in tracked_files:
+        kind = classify_log_file(path.name)
+        rel_name = relative_path_label(path, unzip_dir)
+        file_item = {
+            'file_name': rel_name,
+            'kind': kind,
+            'kind_label': log_kind_label(kind),
+            'line_count': 0,
+            'first_time': None,
+            'last_time': None,
+        }
+        last_ts = None
+        try:
+            with path.open('r', encoding='utf-8', errors='ignore') as handle:
+                for line_no, line in enumerate(handle, start=1):
+                    if time.monotonic() > deadline_at:
+                        scan_timed_out = True
+                        payload['truncated'] = True
+                        payload['error'] = 'raw_window_scan_timeout'
+                        break
+                    raw = str(line or '').rstrip('\r\n')
+                    if not raw.strip():
+                        continue
+                    parsed_ts = parse_log_ts(raw)
+                    timestamp_inferred = False
+                    if parsed_ts:
+                        last_ts = parsed_ts
+                    elif last_ts:
+                        parsed_ts = last_ts
+                        timestamp_inferred = True
+                    if not parsed_ts:
+                        continue
+                    if parsed_ts > window_end:
+                        if not timestamp_inferred:
+                            file_item['last_time'] = parsed_ts.isoformat(sep=' ')
+                            break
+                        continue
+                    if parsed_ts < window_start:
+                        continue
+                    event = parse_internal_log_event(raw, rel_name, kind, line_no)
+                    temperatures = (event or {}).get('temperatures') or {}
+                    command_w = (event or {}).get('command_power_w')
+                    actual_w = (event or {}).get('actual_power_w')
+                    event_type = (event or {}).get('event_type') or 'raw_line'
+                    row = {
+                        'time': parsed_ts.isoformat(sep=' '),
+                        'timestamp_inferred': timestamp_inferred,
+                        'relative_seconds': int((parsed_ts - start_time).total_seconds()),
+                        'source_file': rel_name,
+                        'source_kind': kind,
+                        'source_label': log_kind_label(kind),
+                        'line_no': line_no,
+                        'event_type': event_type,
+                        'event_label': (event or {}).get('event_label') or '原始日志',
+                        'recipe_id': (event or {}).get('recipe_id'),
+                        'recipe_name': (event or {}).get('recipe_name'),
+                        'command_power_w': command_w,
+                        'actual_power_w': actual_w,
+                        'command_power_kw': raw_window_power_kw(command_w),
+                        'actual_power_kw': raw_window_power_kw(actual_w),
+                        'temperatures': temperatures or None,
+                        'pot_temp': temperatures.get('pot_temp'),
+                        'raw': raw[:1200],
+                    }
+                    rows.append(row)
+                    file_item['line_count'] += 1
+                    file_item['first_time'] = file_item['first_time'] or row['time']
+                    file_item['last_time'] = row['time']
+                    payload['source_counts'][kind] = payload['source_counts'].get(kind, 0) + 1
+                    payload['event_counts'][event_type] = payload['event_counts'].get(event_type, 0) + 1
+                    if event_type != 'raw_line':
+                        payload['important_line_count'] += 1
+                    if len(rows) >= max_lines:
+                        payload['truncated'] = True
+                        break
+        except Exception as exc:
+            file_item['error'] = str(exc)[:200]
+        if file_item['line_count'] or file_item.get('error'):
+            payload['files'].append(file_item)
+        if payload['truncated'] or scan_timed_out:
+            break
+
+    rows.sort(key=lambda row: (row.get('time') or '', row.get('source_file') or '', row.get('line_no') or 0))
+    payload['lines'] = rows[:max_lines]
+    payload['line_count'] = len(payload['lines'])
+    payload['available'] = bool(payload['lines'])
+    if not payload['available'] and not payload['error']:
+        payload['error'] = 'raw_window_no_lines'
+    return payload
+
+def thermal_action_text(row):
+    parts = []
+    for key in ('action_label', 'action_summary', 'event_label', 'event_type', 'label', 'kind', 'type', 'action', 'name', 'commands', 'raw', 'raw_line', 'message', 'raw_log_excerpt'):
+        value = (row or {}).get(key)
+        if value:
+            parts.append(str(value))
+    return ' '.join(parts)
+
+def thermal_action_type(text):
+    value = str(text or '')
+    lower = value.lower()
+    if re.search(r'停止加热|功率设置为[:：]?\s*0|功率[:：]\s*0_|cook_finish|烹饪结束', lower):
+        return 'stop'
+    if re.search(r'猪油|投油|油脂|色拉油|花椒油|add oil|stop add oil', lower):
+        return 'oil'
+    if re.search(r'投液料|投料|投菜|自动投放|手动投放|人工投料|开始称重|鸡|肉|菜|椒|葱|姜|蒜|manual', lower):
+        return 'feed'
+    if re.search(r'倾锅|转锅|翻锅|roll mov|out_|锅位|转速|搅拌', lower):
+        return 'pot_motion'
+    if re.search(r'功率|加热|升温|火力|power|read heat|输出功率', lower):
+        return 'power'
+    if re.search(r'温控|温度|temperature|heat info', lower):
+        return 'temperature'
+    if re.search(r'speak|语音|cnengine', lower):
+        return 'voice'
+    return 'action'
+
+def thermal_action_label(text, action_type):
+    value = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if action_type == 'oil':
+        match = re.search(r'([\u4e00-\u9fa5A-Za-z0-9（）()]+油|猪油|油脂|色拉油|花椒油)\s*[:：]?\s*(-?\d+(?:\.\d+)?)?\s*(g|克|ml|毫升)?', value, re.I)
+        if match:
+            return f"{match.group(1)} {match.group(2)}{match.group(3) or 'g'}" if match.group(2) else match.group(1)
+        return '投油/油脂'
+    if action_type == 'feed':
+        match = re.search(r'(?:投放|投料|手动投放|自动投放|开始称重|CNEngine speak=)?[:：]?\s*([\u4e00-\u9fa5A-Za-z0-9（）()、，,\s]+?(?:\d+(?:\.\d+)?\s*(?:g|克|ml|毫升)))', value, re.I)
+        if match:
+            return match.group(1).strip()[:24]
+        return '投料/食材'
+    if action_type == 'power':
+        match = re.search(r'功率(?:设置为|设置_|[:：])?\s*(-?\d+(?:\.\d+)?)', value, re.I)
+        if match:
+            num = float(match.group(1))
+            kw = num / 1000 if abs(num) > 100 else num
+            return f"功率 {kw:.1f}kW"
+        return '功率变化'
+    if action_type == 'stop':
+        return '停止/收尾'
+    if action_type == 'pot_motion':
+        return '倾锅' if re.search(r'倾锅|out_', value, re.I) else '翻锅/转锅'
+    if action_type == 'temperature':
+        return '温度采样'
+    if action_type == 'voice':
+        return '语音提示'
+    return (value or '动作')[:24]
+
+def thermal_action_kw(row, key):
+    direct = (row or {}).get(key)
+    if direct is None:
+        power = (row or {}).get('power') or {}
+        direct = power.get(key) if isinstance(power, dict) else None
+    if direct is None:
+        alt = {
+            'command_power_kw': ('command_kw', 'command_power_w', 'power_w', 'power', 'set_power'),
+            'actual_power_kw': ('actual_kw', 'actual_power_w', 'output_power_w', 'actual_power'),
+        }.get(key, ())
+        for item in alt:
+            if (row or {}).get(item) is not None:
+                direct = (row or {}).get(item)
+                break
+        if direct is None and key == 'command_power_kw' and not isinstance((row or {}).get('power'), dict):
+            direct = (row or {}).get('power')
+    try:
+        num = float(direct)
+    except Exception:
+        return None
+    return round(num / 1000, 3) if abs(num) > 100 else round(num, 3)
+
+def thermal_action_temp(row):
+    temp = (row or {}).get('temperature_c')
+    if temp is None:
+        temp = (row or {}).get('pot_temp') or (row or {}).get('temperature_value') or (row or {}).get('temp')
+    if temp is None:
+        temperatures = (row or {}).get('temperatures') or (row or {}).get('temperature') or {}
+        temp = temperatures.get('pot_temp') or temperatures.get('output_temp') or temperatures.get('value')
+    try:
+        return round(float(temp), 1)
+    except Exception:
+        return None
+
+def thermal_action_priority(action_type, text, temp=None, command_kw=None, actual_kw=None):
+    base = {
+        'oil': 100,
+        'feed': 92,
+        'power': 78,
+        'pot_motion': 74,
+        'stop': 70,
+        'temperature': 42,
+        'voice': 36,
+        'action': 50,
+    }.get(action_type, 50)
+    bonus = 0
+    if temp is not None and temp >= 300:
+        bonus += 12
+    if (command_kw is not None and command_kw >= 12) or (actual_kw is not None and actual_kw >= 12):
+        bonus += 8
+    if re.search(r'风险|异常|报警|失败|超温|高温', str(text or '')):
+        bonus += 20
+    return base + bonus
+
+def build_thermal_action_timeline(cook_start, cook_end, steps=None, events=None, raw_window=None):
+    start_time = to_mysql_dt(cook_start)
+    rows = []
+    seen = set()
+
+    def row_time(row):
+        return to_mysql_dt((row or {}).get('timestamp') or (row or {}).get('time') or (row or {}).get('event_time') or (row or {}).get('target_time') or (row or {}).get('start_time'))
+
+    def row_relative(row, ts):
+        for key in ('relative_second', 'relative_seconds', 'offset_seconds', 'offset'):
+            value = (row or {}).get(key)
+            try:
+                return int(round(float(value)))
+            except Exception:
+                pass
+        if start_time and ts:
+            return int(round((ts - start_time).total_seconds()))
+        return None
+
+    def interesting(row, text):
+        if (row or {}).get('action_type') or (row or {}).get('event_type') not in (None, 'raw_line'):
+            return True
+        return bool(re.search(r'投|油|猪油|液料|食材|鸡|肉|菜|料|功率|加热|温控|停止|倾锅|转锅|翻锅|称重|语音|speak|roll|add oil|COOK|scene|manual|CNEngine', str(text or ''), re.I))
+
+    def push(row, source_hint=''):
+        if not row:
+            return
+        text = thermal_action_text(row)
+        if not interesting(row, text):
+            return
+        ts = row_time(row)
+        rel = row_relative(row, ts)
+        if ts is None and rel is None:
+            return
+        action_type = (row or {}).get('action_type') or thermal_action_type(text)
+        command_kw = thermal_action_kw(row, 'command_power_kw')
+        actual_kw = thermal_action_kw(row, 'actual_power_kw')
+        temp = thermal_action_temp(row)
+        label = (row or {}).get('action_label') or thermal_action_label(text, action_type)
+        raw_line = (row or {}).get('raw_line') or (row or {}).get('raw') or (row or {}).get('message') or text
+        line_no = (row or {}).get('line_no')
+        key = f"{source_hint}|{line_no or ''}|{rel if rel is not None else ''}|{action_type}|{label}"
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append({
+            'action_key': key,
+            'relative_second': rel,
+            'timestamp': ts.isoformat(sep=' ') if ts else None,
+            'action_type': action_type,
+            'action_label': label,
+            'action_summary': str(raw_line or label)[:240],
+            'temperature_c': temp,
+            'command_power_kw': command_kw,
+            'actual_power_kw': actual_kw,
+            'source_file': (row or {}).get('source_file') or (row or {}).get('source_log_name') or (row or {}).get('source') or source_hint,
+            'line_no': line_no,
+            'raw_line': str(raw_line or '')[:1200],
+            'priority': thermal_action_priority(action_type, text, temp, command_kw, actual_kw),
+        })
+
+    for row in steps or []:
+        item = dict(row or {})
+        item.setdefault('action_summary', item.get('commands') or item.get('action') or item.get('name'))
+        item.setdefault('target_time', item.get('time'))
+        push(item, 'recipe_step')
+    for row in events or []:
+        push(row, 'event')
+    for row in (raw_window or {}).get('lines') or []:
+        push(row, row.get('source_file') or 'raw_log')
+
+    rows.sort(key=lambda row: (
+        row.get('relative_second') is None,
+        row.get('relative_second') if row.get('relative_second') is not None else 999999,
+        -(row.get('priority') or 0),
+    ))
+    callouts = []
+    for row in sorted(rows, key=lambda item: (-(item.get('priority') or 0), item.get('relative_second') if item.get('relative_second') is not None else 999999)):
+        if len(callouts) >= 6:
+            break
+        rel = row.get('relative_second')
+        if rel is None:
+            continue
+        if any(abs((item.get('relative_second') or 0) - rel) < 20 for item in callouts) and (row.get('priority') or 0) < 95:
+            continue
+        callouts.append(row)
+    callouts.sort(key=lambda row: row.get('relative_second') if row.get('relative_second') is not None else 999999)
+    return {
+        'action_events': rows,
+        'key_callouts': callouts,
+        'evidence_rows': rows,
+    }
+
+def thermal_cook_target(selected):
+    cook = dict((selected or {}).get('cook') or {})
+    local_id = (selected or {}).get('_structured_job_id') or cook.get('structured_job_id')
+    if local_id:
+        source_id = cook.get('id')
+        cook['structured_job_id'] = local_id
+        cook['source_cook_id'] = source_id
+        cook['machine_log_id'] = cook.get('machine_log_id') or source_id
+        cook['id'] = local_id
+    return cook
+
+def thermal_cook_matches_job_id(row, job_id):
+    if job_id is None:
+        return False
+    cook = (row or {}).get('cook') or {}
+    candidates = [
+        (row or {}).get('_structured_job_id'),
+        cook.get('structured_job_id'),
+        cook.get('id'),
+        cook.get('machine_log_id'),
+        cook.get('source_cook_id'),
+    ]
+    target = str(job_id)
+    return any(value is not None and str(value) == target for value in candidates)
+
+def thermal_available_target(row):
+    cook = thermal_cook_target(row)
+    return {
+        'source': 'db_matched',
+        **cook,
+        'id': cook.get('structured_job_id') or cook.get('id'),
+    }
+
 def integrate_internal_session_energy(evidence_lines, session_end=None):
     rows = []
     for row in evidence_lines or []:
@@ -6002,6 +7090,13 @@ def thermal_workspace_from_internal(file_row, diagnostics, session):
         session.get('evidence_lines') or [],
         session_end=session.get('end_time'),
     )
+    raw_log_window = build_raw_job_log_window(file_row, session.get('start_time'), session.get('end_time'))
+    action_timeline = build_thermal_action_timeline(
+        session.get('start_time'),
+        session.get('end_time'),
+        events=(session.get('evidence_lines') or []) + (energy.get('points') or []),
+        raw_window=raw_log_window,
+    )
     risk_tags = list(session.get('risk_tags') or [])
     if session.get('material_event_count') == 0 and (session.get('max_power_w') or 0) >= 12000:
         risk_tags.append('高功率且未识别投料')
@@ -6026,6 +7121,7 @@ def thermal_workspace_from_internal(file_row, diagnostics, session):
             'material_event_count': session.get('material_event_count') or 0,
             'tilt_event_count': session.get('tilt_event_count') or 0,
             'roll_event_count': session.get('roll_event_count') or 0,
+            'raw_log_line_count': raw_log_window.get('line_count') or 0,
             **{key: value for key, value in energy.items() if key != 'points'},
         },
         'risk_tags': list(dict.fromkeys(risk_tags)),
@@ -6034,7 +7130,11 @@ def thermal_workspace_from_internal(file_row, diagnostics, session):
         'temperature_points': [row for row in energy['points'] if row.get('pot_temp') is not None],
         'power_points': [row for row in energy['points'] if row.get('command_power_kw') or row.get('actual_power_kw')],
         'events': energy['points'],
+        'action_events': action_timeline['action_events'],
+        'key_callouts': action_timeline['key_callouts'],
+        'evidence_rows': action_timeline['evidence_rows'],
         'raw_evidence_lines': session.get('evidence_lines') or [],
+        'raw_log_window': raw_log_window,
         'diagnostics': {
             'diagnosis_code': diagnostics.get('diagnosis_code'),
             'diagnosis_message': diagnostics.get('diagnosis_message'),
@@ -6049,6 +7149,17 @@ def thermal_workspace_from_internal(file_row, diagnostics, session):
 
 def thermal_workspace_from_db(file_row, analysis, selected):
     summary = selected.get('summary') or {}
+    cook_target = thermal_cook_target(selected)
+    cook_start = to_mysql_dt(cook_target.get('start_time') or cook_target.get('create_time'))
+    cook_end = to_mysql_dt(cook_target.get('end_time_calc') or cook_target.get('end_time') or cook_target.get('create_time'))
+    raw_log_window = build_raw_job_log_window(file_row, cook_start, cook_end)
+    action_timeline = build_thermal_action_timeline(
+        cook_start,
+        cook_end,
+        steps=selected.get('steps') or [],
+        events=selected.get('android_actions') or [],
+        raw_window=raw_log_window,
+    )
     max_temp = summary.get('max_temp')
     max_power = summary.get('max_actual_power_kw') or summary.get('max_command_power_kw')
     risk_tags = []
@@ -6070,7 +7181,7 @@ def thermal_workspace_from_db(file_row, analysis, selected):
             'sn': file_row.get('sn'),
             'file_name': file_row.get('file_name'),
         },
-        'selected_target': selected.get('cook') or {},
+        'selected_target': cook_target,
         'summary': {
             'max_pot_temp': max_temp,
             'avg_pot_temp': summary.get('avg_temp'),
@@ -6078,6 +7189,8 @@ def thermal_workspace_from_db(file_row, analysis, selected):
             'temperature_sample_count': summary.get('sample_count') or 0,
             'power_event_count': summary.get('power_sample_count') or 0,
             'material_event_count': sum(1 for row in selected.get('steps') or [] if row.get('commands')),
+            'raw_log_line_count': raw_log_window.get('line_count') or 0,
+            'raw_log_important_line_count': raw_log_window.get('important_line_count') or 0,
             'command_energy_kwh': summary.get('command_energy_kwh') or 0,
             'actual_energy_kwh': summary.get('actual_energy_kwh') or 0,
             'command_energy_kws': round(float(summary.get('command_energy_kwh') or 0) * 3600, 1),
@@ -6089,8 +7202,12 @@ def thermal_workspace_from_db(file_row, analysis, selected):
         'temperature_points': selected.get('temperature_samples') or [],
         'power_points': selected.get('power_samples') or [],
         'events': selected.get('android_actions') or [],
+        'action_events': action_timeline['action_events'],
+        'key_callouts': action_timeline['key_callouts'],
+        'evidence_rows': action_timeline['evidence_rows'],
         'steps': selected.get('steps') or [],
         'raw_evidence_lines': selected.get('android_actions') or [],
+        'raw_log_window': raw_log_window,
         'diagnostics': {
             'diagnosis_code': 'db_matched',
             'diagnosis_message': '已匹配数据库生产记录。',
@@ -6136,19 +7253,31 @@ def build_thermal_safety_workspace(sn, file_id=None, job_id=None, internal_sessi
     ) or {}
 
     diagnostics = None if refresh else read_cached_log_package_diagnostics(file_row['id'])
+    if job_id is not None and not refresh:
+        structured_job = read_structured_cook_job_workspace_payload(real_sn, file_row, job_id)
+        if structured_job:
+            payload = thermal_workspace_from_db(
+                file_row,
+                structured_job['analysis'],
+                structured_job['selected'],
+            )
+            payload['available_targets'] = [thermal_available_target(structured_job['selected'])]
+            payload['internal_sessions'] = [
+                compact_internal_session(row) for row in (diagnostics or {}).get('internal_sessions') or []
+            ]
+            payload['package_lifecycle'] = package_lifecycle
+            payload['data_source_note'] = '已直接复用本地结构化作业条目；原始日志窗口仅用于补充动作和证据。'
+            return payload
     try:
         analysis = build_cook_temperature_analysis(real_sn, file_id=file_row['id'], force_refresh=refresh)
         cooks = analysis.get('cooks') or []
         selected = None
         if job_id is not None:
-            selected = next((row for row in cooks if str((row.get('cook') or {}).get('id')) == str(job_id)), None)
+            selected = next((row for row in cooks if thermal_cook_matches_job_id(row, job_id)), None)
         selected = selected or (cooks[-1] if cooks else None)
         if selected:
             payload = thermal_workspace_from_db(file_row, analysis, selected)
-            payload['available_targets'] = [
-                {'id': (row.get('cook') or {}).get('id'), 'source': 'db_matched', **(row.get('cook') or {})}
-                for row in cooks
-            ]
+            payload['available_targets'] = [thermal_available_target(row) for row in cooks]
             payload['internal_sessions'] = [
                 compact_internal_session(row) for row in (diagnostics or {}).get('internal_sessions') or []
             ]
@@ -7172,6 +8301,594 @@ def build_recipe_top_result(params, job_id=None):
             '水按食材名、分类或原始字段中包含水、清水、饮用水、开水、冷水、热水、高汤、汤汁、汤底、水淀粉等关键词判断。',
             'g/克直接计入，kg/千克/公斤乘1000，L/升乘1000，ml/毫升保留原数值并保留原单位；不确定单位保留原值和原始JSON。',
         ],
+    }
+
+DRY_SPICE_DASHBOARD_CACHE_VERSION = 6
+DRY_SPICE_DASHBOARD_CACHE_TTL_SECONDS = int(os.getenv('DRY_SPICE_DASHBOARD_CACHE_TTL_SECONDS', '21600'))
+DRY_SPICE_DASHBOARD_TOP_LIMIT = int(os.getenv('DRY_SPICE_DASHBOARD_TOP_LIMIT', '500'))
+DRY_SPICE_RECIPE_BATCH_SIZE = int(os.getenv('DRY_SPICE_RECIPE_BATCH_SIZE', '3000'))
+DRY_SPICE_USAGE_QUERY_CHUNK_SIZE = int(os.getenv('DRY_SPICE_USAGE_QUERY_CHUNK_SIZE', '800'))
+
+DRY_SPICE_RULES = [
+    {
+        'tag': '盐味精/基础调味',
+        'keywords': ['salt', 'msg', 'baking soda', '鹽', '盐', '食盐', '精盐', '海盐', '味精', '鸡精', '鸡粉', '味粉', '鲜味粉', '调味粉', '增味剂'],
+        'exclude': ['盐菜', 'salted egg', '咸蛋', '咸鱼', 'salted fish'],
+    },
+    {
+        'tag': '香辛料/干货',
+        'keywords': ['干辣椒', '辣椒干', '辣椒粉', '辣椒面', 'chili powder', 'pepper powder', 'black pepper', 'white pepper', 'peppercorn', 'sichuan pepper', '胡椒粉', '黑胡椒', '白胡椒', '花椒', '麻椒', '藤椒', '孜然', '孜然粉', '五香粉', '十三香', '椒盐', '芝麻', '香料'],
+        'exclude': ['green pepper', 'red pepper', 'bell pepper', 'pepper sauce', 'pepper paste', '胡椒汁', '黑胡椒酱', '青椒', '红椒', '彩椒', '辣椒酱'],
+    },
+    {
+        'tag': '糖类',
+        'keywords': ['sugar', '白糖', '砂糖', '冰糖', '红糖', '糖粉', '精糖', '三温糖', 'brown sugar', 'palm sugar'],
+        'exclude': ['糖醋汁', '糖醋', 'sweet and sour sauce'],
+    },
+    {
+        'tag': '粉类/增稠',
+        'keywords': ['starch', 'corn starch', 'potato starch', '淀粉', '生粉', '面粉', '玉米粉', '土豆粉', '红薯粉', 'cheese powder', '裹粉', '浆粉'],
+        'exclude': ['水淀粉', '淀粉水', '生粉水', '汁', '液', 'sauce'],
+    },
+    {
+        'tag': '复合干料/调料包',
+        'keywords': ['premix', 'pre mix', 'seasoning powder', 'mix powder', '调味包', '干料', '粉料', '料粉', '腌料粉'],
+        'exclude': [],
+    },
+]
+
+DRY_SPICE_CATEGORY_TAGS = {
+    ('8', '44'): '盐味精/基础调味',
+    ('6', '43'): '香辛料/干货',
+    ('10', '5'): '香辛料/干货',
+    ('6', '45'): '糖类/基础调味',
+}
+
+def dry_spice_cache_path(days, batch_id=None):
+    batch_part = f"batch{batch_id}" if batch_id else "no_batch"
+    return CACHE_DIR / f"recipe_dry_spice_dashboard_v{DRY_SPICE_DASHBOARD_CACHE_VERSION}_{batch_part}_{int(days)}d.json"
+
+def dry_spice_text_match(text):
+    clean = str(text or '').strip().lower()
+    if not clean:
+        return None
+    for rule in DRY_SPICE_RULES:
+        if any(ex and ex.lower() in clean for ex in rule.get('exclude', [])):
+            continue
+        for keyword in rule['keywords']:
+            if keyword.lower() in clean:
+                return {'tag': rule['tag'], 'matched_keyword': keyword}
+    return None
+
+def dry_spice_category_match(meta):
+    c1 = str(meta.get('categories_1') or '').strip()
+    c2 = str(meta.get('categories_2') or '').strip()
+    tag = DRY_SPICE_CATEGORY_TAGS.get((c1, c2))
+    if tag:
+        return {'tag': tag, 'matched_keyword': f'分类{c1}/{c2}'}
+    return None
+
+def load_ingredient_dry_spice_meta():
+    rows = fetch_all(
+        "SELECT ingredinent_id, ingredients_name, ingredinent_type, categories_1, categories_2, automatic, lang "
+        "FROM base_ingredients WHERE ingredinent_id IS NOT NULL AND ingredinent_id != ''",
+        source=True,
+        database='btyc',
+    )
+    meta = {}
+    for row in rows:
+        key = str(row.get('ingredinent_id') or '').strip()
+        if not key:
+            continue
+        item = meta.setdefault(key, {
+            'ingredient_id': key,
+            'names': set(),
+            'categories_1': row.get('categories_1'),
+            'categories_2': row.get('categories_2'),
+            'ingredient_type': row.get('ingredinent_type'),
+            'automatic': row.get('automatic'),
+        })
+        name = str(row.get('ingredients_name') or '').strip()
+        if name:
+            item['names'].add(name)
+        if not item.get('categories_1') and row.get('categories_1'):
+            item['categories_1'] = row.get('categories_1')
+        if not item.get('categories_2') and row.get('categories_2'):
+            item['categories_2'] = row.get('categories_2')
+    for item in meta.values():
+        item['names'] = sorted(item['names'])
+    return meta
+
+def dry_spice_match_ingredient(ingredient, ingredient_meta):
+    ingredient_id = first_present(ingredient, 'ingredientsId', 'Ingredients_id', 'ingredientId', 'id')
+    direct_name = first_present(ingredient, 'name', 'materialName', 'food_name', 'ingredient_name')
+    meta = ingredient_meta.get(str(ingredient_id or '').strip()) if ingredient_id else None
+    names = []
+    if direct_name:
+        names.append(str(direct_name))
+    if meta:
+        names.extend(meta.get('names') or [])
+    names = [name for name in dict.fromkeys(str(name or '').strip() for name in names) if name]
+    text = ' '.join(names)
+    text_match = dry_spice_text_match(text)
+    if text_match:
+        return {
+            **text_match,
+            'ingredient_id': str(ingredient_id or ''),
+            'ingredient_name': names[0] if names else '',
+            'source': 'name_keyword',
+        }
+    if meta:
+        category_match = dry_spice_category_match(meta)
+        if category_match:
+            return {
+                **category_match,
+                'ingredient_id': str(ingredient_id or ''),
+                'ingredient_name': names[0] if names else '',
+                'source': 'base_ingredient_category',
+            }
+    raw_match = dry_spice_text_match(json.dumps(ingredient, ensure_ascii=False, default=str))
+    if raw_match:
+        return {
+            **raw_match,
+            'ingredient_id': str(ingredient_id or ''),
+            'ingredient_name': names[0] if names else str(direct_name or ''),
+            'source': 'raw_json_keyword',
+        }
+    return None
+
+def fetch_recent_recipe_usage(days):
+    end_date = datetime.now().date()
+    start_date = end_date - timedelta(days=max(1, int(days or 60)) - 1)
+    owners = resolve_recipe_top_owners({})
+    usage = {}
+    chunks = list(owner_chunks(owners))
+    for chunk in chunks:
+        if not chunk:
+            continue
+        placeholders = ','.join(['%s'] * len(chunk))
+        rows = fetch_all(
+            f"""
+            SELECT l.recipe_id,
+                   COUNT(*) AS recent_production_count,
+                   COUNT(DISTINCT l.sn) AS recent_device_count,
+                   COUNT(DISTINCT l.owner) AS recent_customer_count,
+                   MIN(l.create_time) AS recent_first_time,
+                   MAX(l.create_time) AS recent_last_time
+            FROM btyc.sop_machinelog l FORCE INDEX(idx_owner_mac_time)
+            WHERE l.owner IN ({placeholders})
+              AND l.mac_time >= %s AND l.mac_time <= %s
+              AND l.recipe_id IS NOT NULL AND l.recipe_id <> 0
+            GROUP BY l.recipe_id
+            """,
+            tuple([*chunk, start_date, end_date]),
+            source=True,
+            database='btyc',
+        )
+        for row in rows:
+            rid = int(row.get('recipe_id') or 0)
+            if not rid:
+                continue
+            item = usage.setdefault(rid, {
+                'recent_production_count': 0,
+                'recent_device_ids': 0,
+                'recent_customer_ids': 0,
+                'recent_first_time': None,
+                'recent_last_time': None,
+            })
+            item['recent_production_count'] += int(row.get('recent_production_count') or 0)
+            item['recent_device_ids'] += int(row.get('recent_device_count') or 0)
+            item['recent_customer_ids'] += int(row.get('recent_customer_count') or 0)
+            if row.get('recent_first_time') and (not item['recent_first_time'] or row['recent_first_time'] < item['recent_first_time']):
+                item['recent_first_time'] = row['recent_first_time']
+            if row.get('recent_last_time') and (not item['recent_last_time'] or row['recent_last_time'] > item['recent_last_time']):
+                item['recent_last_time'] = row['recent_last_time']
+    return usage, start_date.isoformat(), end_date.isoformat(), len(owners)
+
+def fetch_source_recipe_usage_counts(days, recipe_ids=None):
+    days = max(1, min(int(days or 60), 180))
+    end_dt = datetime.now().replace(microsecond=0)
+    start_dt = (end_dt - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0)
+    numeric_ids = []
+    seen = set()
+    for recipe_id in recipe_ids or []:
+        text = str(recipe_id or '').strip()
+        if not text.isdigit() or text in seen:
+            continue
+        numeric_ids.append(int(text))
+        seen.add(text)
+    if not numeric_ids:
+        return {}, start_dt.date().isoformat(), end_dt.date().isoformat(), 'no_numeric_recipe_ids'
+
+    usage = {}
+    chunk_size = max(100, min(int(DRY_SPICE_USAGE_QUERY_CHUNK_SIZE or 800), 2000))
+    try:
+        for chunk in chunked(numeric_ids, chunk_size):
+            placeholders = ",".join(["%s"] * len(chunk))
+            rows = fetch_all(
+                f"""
+                SELECT l.recipe_id,
+                       COUNT(*) AS production_count,
+                       COUNT(DISTINCT l.sn) AS device_count,
+                       COUNT(DISTINCT l.owner) AS customer_count,
+                       MIN(l.create_time) AS first_time,
+                       MAX(l.create_time) AS last_time
+                FROM btyc.sop_machinelog l FORCE INDEX(idx_recipe_id)
+                WHERE l.recipe_id IN ({placeholders})
+                  AND l.create_time >= %s
+                  AND l.create_time <= %s
+                GROUP BY l.recipe_id
+                """,
+                tuple([*chunk, start_dt, end_dt]),
+                source=True,
+                database='btyc',
+            )
+            for row in rows:
+                recipe_id = str(row.get('recipe_id') or '').strip()
+                if not recipe_id:
+                    continue
+                usage[recipe_id] = {
+                    'production_count': int(row.get('production_count') or 0),
+                    'device_count': int(row.get('device_count') or 0),
+                    'customer_count': int(row.get('customer_count') or 0),
+                    'first_time': row.get('first_time'),
+                    'last_time': row.get('last_time'),
+                }
+    except Exception as exc:
+        return {}, start_dt.date().isoformat(), end_dt.date().isoformat(), str(exc)
+    return usage, start_dt.date().isoformat(), end_dt.date().isoformat(), ''
+
+def fetch_source_recipe_usage_counts_full_scan(days):
+    days = max(1, min(int(days or 60), 180))
+    end_dt = datetime.now().replace(microsecond=0)
+    start_dt = (end_dt - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0)
+    try:
+        rows = fetch_all(
+            """
+            SELECT l.recipe_id,
+                   COUNT(*) AS production_count,
+                   COUNT(DISTINCT l.sn) AS device_count,
+                   COUNT(DISTINCT l.owner) AS customer_count,
+                   MIN(l.create_time) AS first_time,
+                   MAX(l.create_time) AS last_time
+            FROM btyc.sop_machinelog l
+            WHERE l.create_time >= %s
+              AND l.create_time <= %s
+              AND l.recipe_id IS NOT NULL
+              AND l.recipe_id <> 0
+            GROUP BY l.recipe_id
+            """,
+            (start_dt, end_dt),
+            source=True,
+            database='btyc',
+        )
+    except Exception as exc:
+        return {}, start_dt.date().isoformat(), end_dt.date().isoformat(), str(exc)
+    usage = {}
+    for row in rows:
+        recipe_id = str(row.get('recipe_id') or '').strip()
+        if not recipe_id:
+            continue
+        usage[recipe_id] = {
+            'production_count': int(row.get('production_count') or 0),
+            'device_count': int(row.get('device_count') or 0),
+            'customer_count': int(row.get('customer_count') or 0),
+            'first_time': row.get('first_time'),
+            'last_time': row.get('last_time'),
+        }
+    return usage, start_dt.date().isoformat(), end_dt.date().isoformat(), ''
+
+def fetch_source_recipe_cook_times(recipe_ids=None):
+    numeric_ids = []
+    seen = set()
+    for recipe_id in recipe_ids or []:
+        text = str(recipe_id or '').strip()
+        if not text.isdigit() or text in seen:
+            continue
+        numeric_ids.append(int(text))
+        seen.add(text)
+    if not numeric_ids:
+        return {}, '', datetime.now().date().isoformat(), 'no_numeric_recipe_ids'
+
+    usage = {}
+    chunk_size = max(200, min(int(DRY_SPICE_USAGE_QUERY_CHUNK_SIZE or 800), 2000))
+    try:
+        for chunk in chunked(numeric_ids, chunk_size):
+            placeholders = ",".join(["%s"] * len(chunk))
+            rows = fetch_all(
+                f"""
+                SELECT id AS recipe_id, cook_times AS production_count, latest_cook_time
+                FROM manage_backend.main_recipe
+                WHERE id IN ({placeholders})
+                """,
+                tuple(chunk),
+                source=True,
+                database='manage_backend',
+            )
+            for row in rows:
+                recipe_id = str(row.get('recipe_id') or '').strip()
+                if not recipe_id:
+                    continue
+                usage[recipe_id] = {
+                    'production_count': int(row.get('production_count') or 0),
+                    'first_time': None,
+                    'last_time': row.get('latest_cook_time'),
+                }
+    except Exception as exc:
+        return {}, '', datetime.now().date().isoformat(), str(exc)
+    return usage, '', datetime.now().date().isoformat(), ''
+
+def build_recipe_dry_spice_dashboard(days=60):
+    started = time.time()
+    days = max(1, min(int(days or 60), 180))
+    ensure_analytics_db()
+    batch_id = latest_recipe_safety_batch_id()
+    if not batch_id:
+        return {
+            'generated_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'seconds': round(time.time() - started, 1),
+            'params': {'days': days, 'batch_id': None, 'usage_scope': 'no_recipe_safety_batch'},
+            'usage_metric_source': 'recipe_safety_base.production_count',
+            'overview': {
+                'total_recipes': 0,
+                'with_detail_count': 0,
+                'missing_detail_count': 0,
+                'empty_ingredient_count': 0,
+                'with_dry_spice_count': 0,
+                'no_dry_spice_count': 0,
+                'no_dry_spice_ratio': 0,
+                'total_production_count': 0,
+                'no_dry_production_count': 0,
+                'no_dry_production_ratio': 0,
+                'no_dry_active_recipe_count': 0,
+            },
+            'top_no_dry_usage': [],
+            'category_breakdown': [],
+            'dry_match_breakdown': [],
+            'rule_notes': ['未找到已导入的菜谱安全清洗批次，请先完成菜谱清洗导入。'],
+        }
+    batch = fetch_one(
+        """
+        SELECT id, batch_code, source_file_name, row_count, success_count, imported_at, created_at
+        FROM recipe_import_batches
+        WHERE id=%s
+        """,
+        (batch_id,),
+    ) or {'id': batch_id}
+
+    dry_recipe_ids = set()
+    dry_breakdown = defaultdict(lambda: {'tag': '', 'recipe_ids': set(), 'ingredient_count': 0, 'sample_ingredients': set()})
+    ingredient_rows = fetch_all(
+        """
+        SELECT recipe_id, ingredient_name, ingredient_id, raw_json
+        FROM recipe_safety_ingredients
+        WHERE batch_id=%s
+        """,
+        (batch_id,),
+    )
+    for ingredient in ingredient_rows:
+        ingredient_name = str(ingredient.get('ingredient_name') or '').strip()
+        match = dry_spice_text_match(ingredient_name)
+        if not match:
+            match = dry_spice_text_match(ingredient.get('raw_json'))
+        if not match:
+            continue
+        recipe_id = str(ingredient.get('recipe_id') or '').strip()
+        if not recipe_id:
+            continue
+        tag = match.get('tag') or '干料'
+        dry_recipe_ids.add(recipe_id)
+        item = dry_breakdown[tag]
+        item['tag'] = tag
+        item['recipe_ids'].add(recipe_id)
+        item['ingredient_count'] += 1
+        sample = ingredient_name or match.get('matched_keyword') or str(ingredient.get('ingredient_id') or '')
+        if sample:
+            item['sample_ingredients'].add(sample)
+
+    base_rows = fetch_all(
+        """
+        SELECT b.recipe_id, b.recipe_name, b.category, b.recipe_type, b.production_count,
+               b.device_count, b.customer_count, b.ingredient_count, b.cook_step_count,
+               b.wash_step_count, b.moisten_step_count, b.cook_time, b.detail_missing,
+               b.created_at, b.updated_at, COALESCE(s.max_power_w, 0) AS max_power_w
+        FROM recipe_safety_base b
+        LEFT JOIN recipe_safety_summary s ON s.batch_id=b.batch_id AND s.recipe_id=b.recipe_id
+        WHERE b.batch_id=%s
+        """,
+        (batch_id,),
+    )
+    no_dry_recipe_id_candidates = {
+        str(row.get('recipe_id') or '').strip()
+        for row in base_rows
+        if row.get('recipe_id')
+        and not int(row.get('detail_missing') or 0)
+        and str(row.get('recipe_id') or '').strip() not in dry_recipe_ids
+    }
+    batch_recipe_ids = [str(row.get('recipe_id') or '').strip() for row in base_rows if row.get('recipe_id')]
+    source_usage, usage_start_date, usage_end_date, usage_error = fetch_source_recipe_cook_times(batch_recipe_ids)
+    usage_recipe_ids = set(source_usage.keys())
+    use_source_usage = not usage_error and bool(source_usage)
+
+    total_recipes = len(base_rows)
+    with_detail_count = 0
+    missing_detail_count = 0
+    empty_ingredient_count = 0
+    with_dry_count = 0
+    no_dry_count = 0
+    total_production_count = 0
+    no_dry_production_count = 0
+    no_dry_active_recipe_count = 0
+    no_dry_device_references = 0
+    no_dry_customer_references = 0
+    category_breakdown = defaultdict(lambda: {
+        'category': '',
+        'total_recipe_count': 0,
+        'no_dry_recipe_count': 0,
+        'production_count': 0,
+        'device_references': 0,
+        'customer_references': 0,
+    })
+    no_dry_rows = []
+
+    for row in base_rows:
+        recipe_id = str(row.get('recipe_id') or '').strip()
+        usage = source_usage.get(recipe_id) if use_source_usage else None
+        base_production_count = int(row.get('production_count') or 0)
+        production_count = int((usage or {}).get('production_count') or base_production_count or 0)
+        device_count = int((usage or {}).get('device_count') or row.get('device_count') or 0)
+        customer_count = int((usage or {}).get('customer_count') or row.get('customer_count') or 0)
+        ingredient_count = int(row.get('ingredient_count') or 0)
+        total_production_count += production_count
+        category = row.get('category') or '未分类'
+        cat = category_breakdown[category]
+        cat['category'] = category
+        cat['total_recipe_count'] += 1
+        if int(row.get('detail_missing') or 0):
+            missing_detail_count += 1
+            continue
+        with_detail_count += 1
+        if ingredient_count <= 0:
+            empty_ingredient_count += 1
+        if recipe_id in dry_recipe_ids:
+            with_dry_count += 1
+            continue
+        no_dry_count += 1
+        no_dry_production_count += production_count
+        no_dry_device_references += device_count
+        no_dry_customer_references += customer_count
+        if production_count > 0:
+            no_dry_active_recipe_count += 1
+        cat['no_dry_recipe_count'] += 1
+        cat['production_count'] += production_count
+        cat['device_references'] += device_count
+        cat['customer_references'] += customer_count
+        no_dry_rows.append({
+            'recipe_id': recipe_id,
+            'recipe_name': row.get('recipe_name'),
+            'category': category,
+            'recipe_type': row.get('recipe_type'),
+            'production_count': production_count,
+            'device_count': device_count,
+            'customer_count': customer_count,
+            'ingredient_count': ingredient_count,
+            'cook_step_count': int(row.get('cook_step_count') or 0),
+            'wash_step_count': int(row.get('wash_step_count') or 0),
+            'moisten_step_count': int(row.get('moisten_step_count') or 0),
+            'cook_time': row.get('cook_time'),
+            'max_power_w': float(row.get('max_power_w') or 0),
+            'usage_first_time': usage.get('first_time') if usage else None,
+            'usage_last_time': usage.get('last_time') if usage else None,
+            'created_at': row.get('created_at'),
+            'updated_at': row.get('updated_at'),
+        })
+
+    no_dry_rows.sort(key=lambda r: (r.get('production_count') or 0, r.get('device_count') or 0, r.get('customer_count') or 0), reverse=True)
+    category_rows = []
+    for item in category_breakdown.values():
+        total = int(item['total_recipe_count'] or 0)
+        no_dry = int(item['no_dry_recipe_count'] or 0)
+        category_rows.append({
+            **item,
+            'no_dry_ratio': round(no_dry / total * 100, 2) if total else 0,
+        })
+    category_rows.sort(key=lambda r: (r['no_dry_recipe_count'], r['production_count']), reverse=True)
+    dry_rows = []
+    for item in dry_breakdown.values():
+        dry_rows.append({
+            'tag': item['tag'],
+            'recipe_count': len(item['recipe_ids']),
+            'ingredient_count': item['ingredient_count'],
+            'sample_ingredients': sorted(x for x in item['sample_ingredients'] if x)[:20],
+        })
+    dry_rows.sort(key=lambda r: (r['recipe_count'], r['ingredient_count']), reverse=True)
+
+    ratio = round(no_dry_count / total_recipes * 100, 2) if total_recipes else 0
+    production_ratio = round(no_dry_production_count / total_production_count * 100, 2) if total_production_count else 0
+    return {
+        'generated_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'seconds': round(time.time() - started, 1),
+        'params': {
+            'days': days,
+            'batch_id': batch_id,
+            'batch_code': batch.get('batch_code'),
+            'batch_imported_at': batch.get('imported_at'),
+            'source_file_name': batch.get('source_file_name'),
+            'usage_scope': 'main_recipe_cook_times',
+            'usage_start_date': usage_start_date,
+            'usage_end_date': usage_end_date,
+            'usage_days': days,
+        },
+        'usage_metric_source': 'manage_backend.main_recipe.cook_times / latest_cook_time' if use_source_usage else 'recipe_safety_base.production_count / device_count / customer_count',
+        'overview': {
+            'total_recipes': total_recipes,
+            'with_detail_count': with_detail_count,
+            'missing_detail_count': missing_detail_count,
+            'empty_ingredient_count': empty_ingredient_count,
+            'with_dry_spice_count': with_dry_count,
+            'no_dry_spice_count': no_dry_count,
+            'no_dry_spice_ratio': ratio,
+            'total_production_count': total_production_count,
+            'no_dry_production_count': no_dry_production_count,
+            'no_dry_production_ratio': production_ratio,
+            'no_dry_active_recipe_count': no_dry_active_recipe_count,
+            'no_dry_device_references': no_dry_device_references,
+            'no_dry_customer_references': no_dry_customer_references,
+            'usage_recipe_count': len(usage_recipe_ids),
+            'usage_candidate_no_dry_recipe_count': len(no_dry_recipe_id_candidates),
+            'usage_matched_no_dry_recipe_count': sum(1 for recipe_id in no_dry_recipe_id_candidates if recipe_id in usage_recipe_ids),
+            'usage_matched_batch_recipe_count': sum(1 for recipe_id in no_dry_recipe_id_candidates if recipe_id in usage_recipe_ids),
+            'ingredient_rows_scanned': len(ingredient_rows),
+            'batch_row_count': int(batch.get('row_count') or 0),
+            'batch_success_count': int(batch.get('success_count') or 0),
+            'usage_query_error': usage_error,
+        },
+        'top_no_dry_usage': no_dry_rows[:DRY_SPICE_DASHBOARD_TOP_LIMIT],
+        'top_no_dry_recent': no_dry_rows[:DRY_SPICE_DASHBOARD_TOP_LIMIT],
+        'top_no_dry_all_time': no_dry_rows[:DRY_SPICE_DASHBOARD_TOP_LIMIT],
+        'category_breakdown': category_rows[:100],
+        'dry_match_breakdown': dry_rows,
+        'rule_notes': [
+            '总菜谱口径：最新 recipe_safety 清洗批次内的 recipe_safety_base 菜谱，包含真实使用沉淀的生产次数、设备数、客户数。',
+            '无干料口径：菜谱明细未缺失，且结构化配料未命中盐/味精/鸡精/粉类/糖类/干香辛料/复合干料包等干料关键词。',
+            '使用频次：为保证看板速度，优先读取源菜谱表 main_recipe.cook_times 作为累计使用次数，并展示 latest_cook_time；设备数和客户数沿用清洗批次沉淀字段。',
+            '水淀粉/生粉水/酱汁/液体调料不计入干料；青椒/彩椒等鲜椒不按 pepper 干香辛料误判。',
+            'detail_missing 的菜谱不计入“确认无干料”，单独展示为明细缺失数，避免把未知误判为无干料。',
+        ],
+    }
+
+def get_cached_recipe_dry_spice_dashboard(days=60, force_refresh=False):
+    days = max(1, min(int(days or 60), 180))
+    ensure_analytics_db()
+    batch_id = latest_recipe_safety_batch_id()
+    path = dry_spice_cache_path(days, batch_id)
+    now = time.time()
+    if not force_refresh and path.exists():
+        try:
+            wrapper = json.loads(path.read_text())
+            if wrapper.get('version') == DRY_SPICE_DASHBOARD_CACHE_VERSION and now - float(wrapper.get('created_at') or 0) < DRY_SPICE_DASHBOARD_CACHE_TTL_SECONDS:
+                result = wrapper.get('result') or {}
+                result['cache'] = {
+                    'hit': True,
+                    'created_at': wrapper.get('created_at'),
+                    'ttl_seconds': int(DRY_SPICE_DASHBOARD_CACHE_TTL_SECONDS - (now - float(wrapper.get('created_at') or 0))),
+                }
+                return result
+        except Exception:
+            pass
+    result = build_recipe_dry_spice_dashboard(days)
+    path.write_text(json.dumps({'version': DRY_SPICE_DASHBOARD_CACHE_VERSION, 'created_at': now, 'result': result}, ensure_ascii=False, default=str))
+    result['cache'] = {'hit': False, 'created_at': now, 'ttl_seconds': DRY_SPICE_DASHBOARD_CACHE_TTL_SECONDS}
+    return result
+
+def limit_recipe_dry_spice_dashboard(result, limit=120):
+    limit = max(20, min(int(limit or 120), DRY_SPICE_DASHBOARD_TOP_LIMIT))
+    return {
+        **result,
+        'top_no_dry_usage': (result.get('top_no_dry_usage') or [])[:limit],
+        'top_no_dry_recent': (result.get('top_no_dry_recent') or [])[:limit],
+        'top_no_dry_all_time': (result.get('top_no_dry_all_time') or [])[:limit],
+        'limit': limit,
     }
 
 def build_recipe_top_workbook(result, job):
@@ -9105,6 +10822,109 @@ def device_jobs(
     )
     return result
 
+@app.get("/api/device-jobs/{sn}/export.csv")
+def device_jobs_export_csv(
+    sn: str,
+    request: Request,
+    start_date: str = Query(None),
+    end_date: str = Query(None),
+    keyword: str = Query(None),
+    min_temp: float = Query(None),
+    only_anomaly: int = Query(0),
+    limit: int = Query(5000),
+    authorization: str = Header(None),
+):
+    username = require_auth(authorization=authorization)
+    real_sn, _ = resolve_sn(sn)
+    safe_limit = max(1, min(int(limit or 5000), 10000))
+    result = structured_device_jobs(
+        real_sn,
+        start_date=start_date,
+        end_date=end_date,
+        keyword=keyword,
+        limit=safe_limit,
+    )
+    rows = result.get('items') or []
+    if min_temp is not None:
+        rows = [
+            row for row in rows
+            if row.get('max_pot_temp') is not None and float(row.get('max_pot_temp') or 0) >= float(min_temp)
+        ]
+    if int(only_anomaly or 0):
+        rows = [row for row in rows if row.get('risk_tags')]
+
+    output = StringIO()
+    writer = csv.DictWriter(
+        output,
+        fieldnames=[
+            '导出时间', 'SN', '开始日期', '结束日期', '关键词', '最低温度筛选', '只看风险标签',
+            '作业ID', '开始时间', '结束时间', '菜谱名称', '菜谱ID', '耗时秒',
+            '最高锅温℃', '平均锅温℃', '最高指令功率kW', '最高实际功率kW',
+            '指令能量kWh', '实际能量kWh', '温度样本数', '步骤数',
+            '日志状态', '解析状态', 'DB匹配状态', '告警数', '风险标签',
+            '来源文件ID', '来源文件名', '更新时间',
+        ],
+        extrasaction='ignore',
+    )
+    writer.writeheader()
+    exported_at = datetime.now().isoformat(sep=' ', timespec='seconds')
+    for row in rows:
+        writer.writerow({
+            '导出时间': exported_at,
+            'SN': real_sn,
+            '开始日期': result.get('start_date') or start_date or '',
+            '结束日期': result.get('end_date') or end_date or '',
+            '关键词': keyword or '',
+            '最低温度筛选': '' if min_temp is None else min_temp,
+            '只看风险标签': '是' if int(only_anomaly or 0) else '否',
+            '作业ID': row.get('id'),
+            '开始时间': row.get('start_time'),
+            '结束时间': row.get('end_time'),
+            '菜谱名称': row.get('recipe_name'),
+            '菜谱ID': row.get('recipe_id'),
+            '耗时秒': row.get('duration_seconds'),
+            '最高锅温℃': row.get('max_pot_temp'),
+            '平均锅温℃': row.get('avg_pot_temp'),
+            '最高指令功率kW': row.get('max_command_power_kw'),
+            '最高实际功率kW': row.get('max_actual_power_kw'),
+            '指令能量kWh': row.get('command_energy_kwh'),
+            '实际能量kWh': row.get('actual_energy_kwh'),
+            '温度样本数': row.get('sample_count'),
+            '步骤数': row.get('step_count'),
+            '日志状态': row.get('log_status'),
+            '解析状态': row.get('parse_status'),
+            'DB匹配状态': '已匹配DB作业' if row.get('db_match_status') == 'matched' else 'DB未匹配',
+            '告警数': row.get('alert_count'),
+            '风险标签': '、'.join(row.get('risk_tags') or []),
+            '来源文件ID': row.get('source_file_id'),
+            '来源文件名': row.get('file_name'),
+            '更新时间': row.get('updated_at'),
+        })
+    data = output.getvalue().encode('utf-8-sig')
+    log_event(
+        username,
+        'device_jobs_export_csv',
+        request,
+        sn=real_sn,
+        detail={
+            'start_date': result.get('start_date'),
+            'end_date': result.get('end_date'),
+            'keyword': keyword,
+            'min_temp': min_temp,
+            'only_anomaly': bool(only_anomaly),
+            'rows': len(rows),
+        },
+    )
+    filename = f"device_jobs_{real_sn}_{result.get('start_date') or 'start'}_{result.get('end_date') or 'end'}_{len(rows)}.csv"
+    return StreamingResponse(
+        BytesIO(data),
+        media_type='text/csv; charset=utf-8',
+        headers={
+            'Content-Disposition': f'attachment; filename="{filename}"',
+            'X-Export-Rows': str(len(rows)),
+        },
+    )
+
 @app.post("/api/structured/watch/{sn}")
 def watch_structured_device(sn: str, request: Request, authorization: str = Header(None)):
     username = require_auth(authorization=authorization)
@@ -9184,6 +11004,10 @@ def device_log_backfill(
 @app.get("/api/log-parse-tasks/{task_id}")
 def log_parse_task(task_id: str, request: Request, authorization: str = Header(None)):
     username = require_auth(authorization=authorization)
+    task = fetch_one("SELECT sn FROM log_parse_tasks WHERE task_id=%s", (task_id,))
+    if task and task.get('sn'):
+        recover_stale_log_parse_tasks(task.get('sn'))
+        recover_stale_parsing_packages(task.get('sn'))
     payload = lifecycle_task_payload(task_id)
     log_event(username, 'log_parse_task_view', request, sn=payload.get('sn'), detail={'task_id': task_id})
     return payload
@@ -9240,7 +11064,10 @@ def retry_log_package(
         """,
         (task_id, package.get('sn'), file_id, now),
     )
-    set_log_package_lifecycle(package.get('sn'), file_id, parse_status='queued')
+    set_log_package_lifecycle(
+        package.get('sn'), file_id, parse_status='queued',
+        allow_stage_regression=True,
+    )
     kick_log_lifecycle_task(task_id)
     log_event(username, 'log_package_retry', request, sn=package.get('sn'), detail={'file_id': file_id, 'stage': stage, 'force': force, 'task_id': task_id})
     return lifecycle_task_payload(task_id)
@@ -9270,6 +11097,7 @@ def clear_log_package_cache(file_id: int, request: Request, authorization: str =
         parse_status='parsed' if package.get('storage_status') == 'stored' else 'not_started',
         storage_status=package.get('storage_status'),
         extra={'downloaded_path': None, 'unzipped_path': None, 'parsed_cache_path': None},
+        allow_stage_regression=True,
     )
     log_event(username, 'log_package_clear_cache', request, sn=package.get('sn'), detail={'file_id': file_id, 'removed': removed})
     return {'ok': True, 'file_id': file_id, 'removed': removed, 'structured_data_preserved': True}
@@ -9649,6 +11477,2331 @@ def sync_thermal_knowledge(request: Request, recipe_limit: int = Query(20000), a
         )
         raise HTTPException(status_code=500, detail=f"热物性库同步失败：{exc}")
 
+# ── Recipe Safety Cleaning APIs ───────────────────────────────────
+
+def latest_recipe_safety_batch_id():
+    row = fetch_one(
+        "SELECT id FROM recipe_import_batches WHERE status IN ('IMPORTED','DRY_RUN') ORDER BY imported_at DESC, id DESC LIMIT 1"
+    )
+    return int(row['id']) if row else None
+
+
+def chunked(rows, size=500):
+    for index in range(0, len(rows), size):
+        yield rows[index:index + size]
+
+
+def seed_recipe_safety_rules(cur, config=None):
+    now = datetime.now().replace(microsecond=0)
+    config = config or DEFAULT_RULE_CONFIG
+    rows = []
+    for code, (name, severity, desc) in RULE_DEFS.items():
+        rows.append((code, name, desc, 1, severity, recipe_json_dumps(config), now, now))
+    cur.executemany(
+        """
+        INSERT INTO recipe_safety_rules(rule_code, rule_name, rule_description, enabled, severity, config_json, created_at, updated_at)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+        ON DUPLICATE KEY UPDATE
+            rule_name=VALUES(rule_name),
+            rule_description=VALUES(rule_description),
+            severity=VALUES(severity),
+            config_json=VALUES(config_json),
+            updated_at=VALUES(updated_at)
+        """,
+        rows,
+    )
+
+
+def persist_recipe_safety_analysis(analysis, force=False, dry_run=False, output_path=''):
+    ensure_analytics_db()
+    batch = analysis['batch']
+    existing = fetch_one(
+        "SELECT id, batch_code, imported_at FROM recipe_import_batches WHERE source_file_hash=%s AND status='IMPORTED' ORDER BY imported_at DESC LIMIT 1",
+        (batch['source_file_hash'],),
+    )
+    if existing and not force:
+        raise ValueError(f"同一文件已导入：batch_id={existing['id']} batch_code={existing['batch_code']}，如需重导请使用 force。")
+    if dry_run:
+        return {'batch_id': None, 'dry_run': True, 'existing': existing}
+
+    now = datetime.now().replace(microsecond=0)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            seed_recipe_safety_rules(cur, batch.get('thresholds') or DEFAULT_RULE_CONFIG)
+            cur.execute(
+                """
+                INSERT INTO recipe_import_batches(
+                    batch_code, source_file_name, source_file_hash, source_sheet_name,
+                    row_count, success_count, failed_count, rule_version, imported_by,
+                    imported_at, status, error_message, config_json, output_path, created_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'IMPORTED',%s,%s,%s,%s)
+                """,
+                (
+                    batch['batch_code'], batch['source_file_name'], batch['source_file_hash'], batch['source_sheet_name'],
+                    batch['row_count'], batch['success_count'], batch['failed_count'], batch['rule_version'],
+                    batch.get('imported_by'), batch['imported_at'], batch.get('error_message', ''),
+                    recipe_json_dumps(batch.get('thresholds') or {}), output_path, now,
+                ),
+            )
+            batch_id = cur.lastrowid
+            for summary in analysis['summaries']:
+                summary['import_batch_id'] = batch_id
+
+            base_rows = []
+            for recipe in analysis['recipes']:
+                base_rows.append((
+                    batch_id, recipe['recipe_id'], recipe['recipe_name'], recipe.get('category'), recipe.get('recipe_type'),
+                    recipe.get('production_count') or 0, recipe.get('device_count') or 0, recipe.get('customer_count') or 0,
+                    recipe.get('cook_time'), recipe.get('cook_step_count') or 0, recipe.get('wash_step_count') or 0,
+                    recipe.get('moisten_step_count') or 0, recipe.get('ingredient_count') or 0, recipe.get('description'),
+                    recipe.get('steps_description'), recipe.get('ingredient_total_weight'), recipe.get('initial_temperature'),
+                    recipe_json_dumps(recipe.get('initial_temperature_array')),
+                    recipe_json_dumps(recipe.get('cook_steps_json')),
+                    recipe_json_dumps(recipe.get('wash_steps_json')),
+                    recipe_json_dumps(recipe.get('moisten_steps_json')),
+                    recipe_json_dumps(recipe.get('ingredients_json')),
+                    1 if recipe.get('detail_missing') else 0, recipe.get('source_row_number'), now, now,
+                ))
+            for rows in chunked(base_rows, 300):
+                cur.executemany(
+                    """
+                    INSERT INTO recipe_safety_base(
+                        batch_id, recipe_id, recipe_name, category, recipe_type, production_count, device_count,
+                        customer_count, cook_time, cook_step_count, wash_step_count, moisten_step_count,
+                        ingredient_count, description, steps_description, ingredient_total_weight, initial_temperature,
+                        initial_temperature_array_json, cook_steps_json, wash_steps_json, moisten_steps_json,
+                        ingredients_json, detail_missing, source_row_number, created_at, updated_at
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    rows,
+                )
+
+            step_rows = [(
+                batch_id, row['recipe_id'], row['recipe_name'], row.get('step_index'), row.get('step_time'),
+                row.get('inferred_duration_seconds'), row.get('step_type'), row.get('power_w'), row.get('power_kw'),
+                row.get('speed'), row.get('position'), row.get('automatic'), row.get('commands'),
+                recipe_json_dumps(row.get('raw')), now,
+            ) for row in analysis['steps']]
+            for rows in chunked(step_rows, 1000):
+                cur.executemany(
+                    """
+                    INSERT INTO recipe_safety_steps(
+                        batch_id, recipe_id, recipe_name, step_index, step_time, inferred_duration_seconds,
+                        step_type, power_w, power_kw, speed, position, automatic, commands, raw_json, created_at
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    rows,
+                )
+
+            ingredient_rows = [(
+                batch_id, row['recipe_id'], row['recipe_name'], row.get('ingredient_index'), row.get('ingredient_name'),
+                row.get('ingredient_id'), row.get('dosage'), row.get('unit'), row.get('automatic'), row.get('feeding_mode'),
+                row.get('position'), recipe_json_dumps(row.get('raw')), ','.join(row.get('matched_keywords') or []), now,
+            ) for row in analysis['ingredients']]
+            for rows in chunked(ingredient_rows, 1000):
+                cur.executemany(
+                    """
+                    INSERT INTO recipe_safety_ingredients(
+                        batch_id, recipe_id, recipe_name, ingredient_index, ingredient_name, ingredient_id,
+                        dosage, unit, automatic, feeding_mode, position, raw_json, matched_keywords, created_at
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    rows,
+                )
+
+            hit_rows = [(
+                batch_id, row['recipe_id'], row['recipe_name'], row.get('rule_code'), row.get('rule_name'),
+                row.get('severity'), row.get('evidence_type'), row.get('evidence_step_index'), row.get('evidence_time'),
+                row.get('evidence_power_w'), row.get('evidence_duration_seconds'), row.get('evidence_commands'),
+                recipe_json_dumps(row.get('evidence_json')), row.get('explanation'), now,
+            ) for row in analysis['hits']]
+            for rows in chunked(hit_rows, 1000):
+                cur.executemany(
+                    """
+                    INSERT INTO recipe_safety_hits(
+                        batch_id, recipe_id, recipe_name, rule_code, rule_name, severity, evidence_type,
+                        evidence_step_index, evidence_time, evidence_power_w, evidence_duration_seconds,
+                        evidence_commands, evidence_json, explanation, created_at
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    rows,
+                )
+
+            summary_rows = [(
+                batch_id, row['recipe_id'], row['recipe_name'], row.get('category'), row.get('production_count') or 0,
+                row.get('device_count') or 0, row.get('customer_count') or 0, row.get('max_power_w'), row.get('max_power_kw'),
+                row.get('first_feed_time'), row.get('first_high_power_time'), row.get('initial_temperature'),
+                row.get('risk_score') or 0, row.get('risk_level'), recipe_json_dumps(row.get('risk_tags')),
+                recipe_json_dumps(row.get('hit_rule_codes')), row.get('review_status'), row.get('review_note'), now, now,
+            ) for row in analysis['summaries']]
+            for rows in chunked(summary_rows, 1000):
+                cur.executemany(
+                    """
+                    INSERT INTO recipe_safety_summary(
+                        batch_id, recipe_id, recipe_name, category, production_count, device_count, customer_count,
+                        max_power_w, max_power_kw, first_feed_time, first_high_power_time, initial_temperature,
+                        risk_score, risk_level, risk_tags_json, hit_rule_codes_json, review_status, review_note,
+                        created_at, updated_at
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    rows,
+                )
+        conn.commit()
+        return {
+            'batch_id': batch_id,
+            'base_rows': len(base_rows),
+            'step_rows': len(step_rows),
+            'ingredient_rows': len(ingredient_rows),
+            'hit_rows': len(hit_rows),
+            'summary_rows': len(summary_rows),
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def recipe_safety_batch_overview(batch_id):
+    if not batch_id:
+        return {}
+    total = fetch_one("SELECT COUNT(*) AS total FROM recipe_safety_summary WHERE batch_id=%s", (batch_id,)) or {}
+    by_level = fetch_all(
+        "SELECT risk_level, COUNT(*) AS cnt FROM recipe_safety_summary WHERE batch_id=%s GROUP BY risk_level",
+        (batch_id,),
+    )
+    rule_rows = fetch_all(
+        "SELECT rule_code, COUNT(DISTINCT recipe_id) AS cnt FROM recipe_safety_hits WHERE batch_id=%s GROUP BY rule_code",
+        (batch_id,),
+    )
+    level_map = {row['risk_level']: int(row['cnt'] or 0) for row in by_level}
+    rule_map = {row['rule_code']: int(row['cnt'] or 0) for row in rule_rows}
+    return {
+        'total_recipes': int(total.get('total') or 0),
+        'risk_recipes': sum(v for k, v in level_map.items() if k != '无明显候选'),
+        'high_risk': level_map.get('高风险', 0),
+        'medium_risk': level_map.get('中风险', 0),
+        'low_risk': level_map.get('低风险', 0),
+        'missing_detail': rule_map.get('R010', 0),
+        'frequent_usage': rule_map.get('R008', 0),
+        'power_15kw': rule_map.get('R006', 0),
+        'after_oil_window_high_power': rule_map.get('R003', 0),
+        'after_oil_no_food_high_power': rule_map.get('R012', 0),
+        'after_oil_high_power': rule_map.get('R003', 0) + rule_map.get('R012', 0),
+        'before_feed_high_power': rule_map.get('R002', 0),
+        'after_moisten_no_oil_high_power': rule_map.get('R011', 0),
+        'all_10kw': rule_map.get('R013', 0),
+        'hot_300_ratio': rule_map.get('R014', 0),
+    }
+
+
+def recipe_safety_filtered_overview(batch_id, join_sql, where_sql, args):
+    if not batch_id:
+        return {}
+    filtered_subquery = f"SELECT DISTINCT s.recipe_id FROM recipe_safety_summary s {join_sql} WHERE {where_sql}"
+    summary = fetch_one(
+        f"""
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN s.risk_level='高风险' THEN 1 ELSE 0 END) AS high_risk,
+               SUM(CASE WHEN s.risk_level='中风险' THEN 1 ELSE 0 END) AS medium_risk,
+               SUM(CASE WHEN s.risk_level='低风险' THEN 1 ELSE 0 END) AS low_risk,
+               SUM(CASE WHEN s.risk_level!='无明显候选' THEN 1 ELSE 0 END) AS risk_recipes
+        FROM recipe_safety_summary s
+        JOIN ({filtered_subquery}) f ON f.recipe_id=s.recipe_id
+        WHERE s.batch_id=%s
+        """,
+        tuple(args + [batch_id]),
+    ) or {}
+    rule_placeholders = ",".join(["%s"] * len(CORE_RECIPE_SAFETY_RULE_CODES))
+    rule_rows = fetch_all(
+        f"""
+        SELECT h.rule_code, COUNT(DISTINCT h.recipe_id) AS cnt
+        FROM recipe_safety_hits h
+        JOIN ({filtered_subquery}) f ON f.recipe_id=h.recipe_id
+        WHERE h.batch_id=%s AND h.rule_code IN ({rule_placeholders})
+        GROUP BY h.rule_code
+        """,
+        tuple(args + [batch_id] + list(CORE_RECIPE_SAFETY_RULE_CODES)),
+    )
+    rule_map = {row['rule_code']: int(row['cnt'] or 0) for row in rule_rows}
+    total = int(summary.get('total') or 0)
+    return {
+        'total_recipes': total,
+        'risk_recipes': int(summary.get('risk_recipes') or 0),
+        'high_risk': int(summary.get('high_risk') or 0),
+        'medium_risk': int(summary.get('medium_risk') or 0),
+        'low_risk': int(summary.get('low_risk') or 0),
+        'after_moisten_no_oil_high_power': rule_map.get('R011', 0),
+        'after_oil_no_food_high_power': rule_map.get('R012', 0),
+        'all_10kw': rule_map.get('R013', 0),
+        'hot_300_ratio': rule_map.get('R014', 0),
+        'is_filtered': True,
+    }
+
+
+@app.get("/api/recipe-safety/batches")
+def recipe_safety_batches(request: Request, authorization: str = Header(None)):
+    username = require_auth(authorization=authorization)
+    ensure_analytics_db()
+    rows = fetch_all(
+        """
+        SELECT id, batch_code, source_file_name, source_file_hash, source_sheet_name, row_count,
+               success_count, failed_count, rule_version, imported_by, imported_at, status,
+               output_path, created_at
+        FROM recipe_import_batches
+        ORDER BY imported_at DESC, id DESC
+        LIMIT 50
+        """
+    )
+    latest_id = int(rows[0]['id']) if rows else None
+    log_event(username, 'recipe_safety_batches', request, detail={'count': len(rows)})
+    return {'items': rows, 'latest_batch_id': latest_id, 'overview': recipe_safety_batch_overview(latest_id)}
+
+
+CORE_RECIPE_SAFETY_RULE_CODES = ('R011', 'R012', 'R013', 'R014')
+
+
+def parse_recipe_safety_rule_codes(rule_code='', rule_codes=''):
+    raw = []
+    for value in (rule_code, rule_codes):
+        if not value:
+            continue
+        raw.extend(re.split(r'[,，\s]+', str(value)))
+    seen = set()
+    parsed = []
+    for code in raw:
+        normalized = str(code or '').strip().upper()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            parsed.append(normalized)
+    return parsed
+
+
+RECIPE_SAFETY_USAGE_CACHE = {}
+RECIPE_SAFETY_USAGE_PREWARM_TASKS = {}
+RECIPE_SAFETY_USAGE_PREWARM_LOCK = threading.Lock()
+
+
+def recipe_safety_usage_cache_key(recipe_id, recipe_name, days):
+    payload = f"{recipe_id or ''}|{recipe_name or ''}|{int(days or 0)}"
+    return hashlib.sha1(payload.encode('utf-8')).hexdigest()
+
+
+def load_recipe_safety_usage_db_cache(cache_key, allow_expired=False):
+    ensure_analytics_db()
+    row = fetch_one(
+        "SELECT * FROM recipe_safety_usage_cache WHERE cache_key=%s",
+        (cache_key,),
+    )
+    if not row:
+        return None
+    now_dt = datetime.now().replace(microsecond=0)
+    expires_at = row.get('expires_at')
+    stale = bool(expires_at and expires_at < now_dt)
+    if stale and not allow_expired:
+        return None
+    try:
+        result = json.loads(row.get('result_json') or '{}')
+    except Exception:
+        return None
+    cache_meta = dict(result.get('cache') or {})
+    cache_meta.update({
+        'hit': True,
+        'source': 'local_db',
+        'stale': stale,
+        'created_at': row.get('updated_at'),
+        'expires_at': expires_at,
+        'last_success_at': row.get('last_success_at'),
+        'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS,
+    })
+    result['cache'] = cache_meta
+    if stale:
+        result['explanation'] = f"源库关联暂不可用，当前展示上次成功缓存；{result.get('explanation') or ''}"
+    return result
+
+
+def save_recipe_safety_usage_db_cache(cache_key, recipe_id, recipe_name, days, result):
+    if not result or result.get('match_status') in ('query_failed', 'not_loaded'):
+        return
+    now_dt = datetime.now().replace(microsecond=0)
+    expires_at = now_dt + timedelta(seconds=RECIPE_SEARCH_CACHE_TTL_SECONDS)
+    summary = result.get('summary') or {}
+    payload = dict(result)
+    payload['cache'] = {
+        'hit': False,
+        'source': result.get('source') or 'source_db',
+        'created_at': time.time(),
+        'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS,
+    }
+    execute_local(
+        """
+        INSERT INTO recipe_safety_usage_cache(
+            cache_key, recipe_id, recipe_name, days, match_status,
+            production_count, device_count, customer_count, result_json,
+            last_success_at, created_at, updated_at, expires_at
+        ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON DUPLICATE KEY UPDATE
+            recipe_id=VALUES(recipe_id),
+            recipe_name=VALUES(recipe_name),
+            days=VALUES(days),
+            match_status=VALUES(match_status),
+            production_count=VALUES(production_count),
+            device_count=VALUES(device_count),
+            customer_count=VALUES(customer_count),
+            result_json=VALUES(result_json),
+            last_success_at=VALUES(last_success_at),
+            updated_at=VALUES(updated_at),
+            expires_at=VALUES(expires_at)
+        """,
+        (
+            cache_key,
+            str(recipe_id or '')[:64],
+            str(recipe_name or '')[:255],
+            int(days or 0),
+            str(result.get('match_status') or '')[:64],
+            int(summary.get('production_count') or 0),
+            int(summary.get('device_count') or 0),
+            int(summary.get('customer_count') or 0),
+            json.dumps(payload, ensure_ascii=False, default=str),
+            now_dt,
+            now_dt,
+            now_dt,
+            expires_at,
+        ),
+    )
+    save_recipe_safety_usage_index(recipe_id, recipe_name, days, result)
+
+
+def save_recipe_safety_usage_index(recipe_id, recipe_name, days, result):
+    """Persist recipe-device-customer usage as a relational local index.
+
+    The JSON cache is useful for rendering a detail card, but a relational index
+    is the stable base layer for repeated cross-user lookups and future recipe /
+    device / customer dimension queries.
+    """
+    if not result or result.get('match_status') != 'matched':
+        return
+    summary = result.get('summary') or {}
+    if int(summary.get('production_count') or 0) <= 0:
+        return
+    recipe_key = recipe_usage_daily_key(recipe_id, recipe_name)
+    if not recipe_key:
+        return
+    days = min(int(days or MAX_RECIPE_SEARCH_DAYS), MAX_RECIPE_SEARCH_DAYS)
+    now_dt = datetime.now().replace(microsecond=0)
+    devices = result.get('devices') or []
+    values = []
+    for device in devices:
+        sn = str(device.get('sn') or '').strip()
+        if not sn:
+            continue
+        company_id = device.get('company_id')
+        try:
+            company_id = int(company_id) if company_id not in (None, '') else None
+        except Exception:
+            company_id = None
+        values.append((
+            recipe_key,
+            str(recipe_id or '')[:64],
+            str(recipe_name or '')[:255],
+            days,
+            sn[:64],
+            company_id,
+            str(device.get('customer_name') or '')[:255],
+            str(device.get('region') or '')[:255],
+            str(device.get('version') or '')[:255],
+            int(device.get('production_count') or 0),
+            device.get('first_time'),
+            device.get('last_time'),
+            device.get('avg_duration_seconds'),
+            device.get('max_pot_temp'),
+            str(device.get('data_source') or result.get('source') or 'source_db')[:64],
+            now_dt,
+        ))
+    if not values:
+        return
+    execute_local(
+        "DELETE FROM recipe_safety_usage_index WHERE recipe_key=%s AND days=%s",
+        (recipe_key, days),
+    )
+    executemany_local(
+        """
+        INSERT INTO recipe_safety_usage_index(
+            recipe_key, recipe_id, recipe_name, days, sn, company_id,
+            customer_name, region, version, production_count, first_time,
+            last_time, avg_duration_seconds, max_pot_temp, data_source, updated_at
+        ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON DUPLICATE KEY UPDATE
+            recipe_id=VALUES(recipe_id),
+            recipe_name=VALUES(recipe_name),
+            company_id=VALUES(company_id),
+            customer_name=VALUES(customer_name),
+            region=VALUES(region),
+            version=VALUES(version),
+            production_count=VALUES(production_count),
+            first_time=VALUES(first_time),
+            last_time=VALUES(last_time),
+            avg_duration_seconds=VALUES(avg_duration_seconds),
+            max_pot_temp=VALUES(max_pot_temp),
+            data_source=VALUES(data_source),
+            updated_at=VALUES(updated_at)
+        """,
+        values,
+    )
+
+
+def recipe_safety_usage_index_stats():
+    if not ensure_analytics_db():
+        return {'enabled': False, 'row_count': 0}
+    row = fetch_one(
+        """
+        SELECT COUNT(*) AS row_count,
+               SUM(production_count) AS production_count,
+               COUNT(DISTINCT recipe_key) AS recipe_count,
+               COUNT(DISTINCT sn) AS device_count,
+               COUNT(DISTINCT COALESCE(CAST(company_id AS CHAR), customer_name)) AS customer_count,
+               MIN(first_time) AS first_time,
+               MAX(last_time) AS last_time,
+               MAX(updated_at) AS updated_at
+        FROM recipe_safety_usage_index
+        """
+    ) or {}
+    return {
+        'enabled': True,
+        'row_count': int(row.get('row_count') or 0),
+        'production_count': int(row.get('production_count') or 0),
+        'recipe_count': int(row.get('recipe_count') or 0),
+        'device_count': int(row.get('device_count') or 0),
+        'customer_count': int(row.get('customer_count') or 0),
+        'first_time': row.get('first_time'),
+        'last_time': row.get('last_time'),
+        'updated_at': row.get('updated_at'),
+        'source': 'recipe_safety_usage_index',
+        'scope_note': '来自已成功关联过的源库/结构化库结果，按菜谱-设备-客户维度固化复用。',
+    }
+
+
+def recipe_safety_usage_lookup_index(recipe_id, recipe_name, days=None):
+    if not ensure_analytics_db():
+        return None
+    recipe_key = recipe_usage_daily_key(recipe_id, recipe_name)
+    if not recipe_key:
+        return None
+    days = min(int(days or MAX_RECIPE_SEARCH_DAYS), MAX_RECIPE_SEARCH_DAYS)
+    summary = fetch_one(
+        """
+        SELECT SUM(production_count) AS production_count,
+               COUNT(DISTINCT sn) AS device_count,
+               COUNT(DISTINCT COALESCE(CAST(company_id AS CHAR), customer_name)) AS customer_count,
+               MIN(first_time) AS first_time,
+               MAX(last_time) AS last_time,
+               ROUND(SUM(CASE WHEN avg_duration_seconds IS NULL THEN 0 ELSE avg_duration_seconds * production_count END)
+                   / NULLIF(SUM(CASE WHEN avg_duration_seconds IS NULL THEN 0 ELSE production_count END), 0), 1) AS avg_duration_seconds,
+               MAX(max_pot_temp) AS max_pot_temp,
+               MAX(updated_at) AS updated_at
+        FROM recipe_safety_usage_index
+        WHERE recipe_key=%s AND days=%s
+        """,
+        (recipe_key, days),
+    ) or {}
+    production_count = int(summary.get('production_count') or 0)
+    if production_count <= 0:
+        return None
+    devices = fetch_all(
+        """
+        SELECT sn, company_id, customer_name, region, version,
+               production_count, first_time, last_time, avg_duration_seconds,
+               max_pot_temp, data_source, updated_at
+        FROM recipe_safety_usage_index
+        WHERE recipe_key=%s AND days=%s
+        ORDER BY production_count DESC, last_time DESC
+        LIMIT 80
+        """,
+        (recipe_key, days),
+    )
+    customer_rows = fetch_all(
+        """
+        SELECT COALESCE(company_id, 0) AS company_id,
+               COALESCE(MAX(customer_name), '未知客户') AS customer_name,
+               COALESCE(MAX(region), '') AS region,
+               COUNT(DISTINCT sn) AS device_count,
+               SUM(production_count) AS production_count,
+               MIN(first_time) AS first_time,
+               MAX(last_time) AS last_time
+        FROM recipe_safety_usage_index
+        WHERE recipe_key=%s AND days=%s
+        GROUP BY COALESCE(CAST(company_id AS CHAR), customer_name)
+        ORDER BY production_count DESC, last_time DESC
+        LIMIT 50
+        """,
+        (recipe_key, days),
+    )
+    return {
+        'source': 'usage_index',
+        'match_status': 'matched',
+        'match_strategy': 'local_recipe_device_customer_index',
+        'start_date': (datetime.now() - timedelta(days=days - 1)).date().isoformat(),
+        'end_date': datetime.now().date().isoformat(),
+        'summary': {
+            'production_count': production_count,
+            'device_count': int(summary.get('device_count') or 0),
+            'customer_count': int(summary.get('customer_count') or 0),
+            'first_time': summary.get('first_time'),
+            'last_time': summary.get('last_time'),
+            'avg_duration_seconds': summary.get('avg_duration_seconds'),
+            'max_pot_temp': summary.get('max_pot_temp'),
+        },
+        'devices': [
+            {
+                'sn': row.get('sn'),
+                'company_id': row.get('company_id'),
+                'customer_name': row.get('customer_name') or '未知客户',
+                'region': row.get('region') or '',
+                'version': row.get('version') or '',
+                'production_count': int(row.get('production_count') or 0),
+                'first_time': row.get('first_time'),
+                'last_time': row.get('last_time'),
+                'avg_duration_seconds': row.get('avg_duration_seconds'),
+                'max_pot_temp': row.get('max_pot_temp'),
+                'data_source': row.get('data_source') or 'usage_index',
+            }
+            for row in devices
+        ],
+        'customers': [
+            {
+                'company_id': row.get('company_id'),
+                'customer_name': row.get('customer_name') or '未知客户',
+                'region': row.get('region') or '',
+                'device_count': int(row.get('device_count') or 0),
+                'production_count': int(row.get('production_count') or 0),
+                'first_time': row.get('first_time'),
+                'last_time': row.get('last_time'),
+            }
+            for row in customer_rows
+        ],
+        'recent_logs': [],
+        'explanation': '优先命中云端本地“菜谱-设备-客户生产索引”；这是已成功关联过的公共数据底座，适合多人高频复用。最近生产明细可在单设备作业页继续追溯。',
+        'cache': {'hit': True, 'source': 'usage_index', 'created_at': summary.get('updated_at'), 'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS},
+        'coverage': {
+            'scope': 'materialized_recipe_device_customer_index',
+            'complete': False,
+            'note': '索引来自已同步/预热过的菜谱；未入库菜谱可点击同步关联库或预热当前筛选补齐。',
+        },
+    }
+
+
+def recipe_safety_usage_placeholder(days=None, explanation='生产日志关联尚未加载，先展示本地清洗规则、步骤和配料。'):
+    days = min(int(days or MAX_RECIPE_SEARCH_DAYS), MAX_RECIPE_SEARCH_DAYS)
+    end_dt = datetime.now().replace(microsecond=0)
+    start_dt = (end_dt - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0)
+    return {
+        'source': 'not_loaded',
+        'match_status': 'not_loaded',
+        'summary': {'production_count': 0, 'device_count': 0, 'customer_count': 0},
+        'devices': [],
+        'customers': [],
+        'recent_logs': [],
+        'start_date': start_dt.date().isoformat(),
+        'end_date': end_dt.date().isoformat(),
+        'explanation': explanation,
+        'cache': {'hit': False, 'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS},
+    }
+
+
+def recipe_safety_usage_cache_stats():
+    ensure_analytics_db()
+    structured = fetch_one(
+        """
+        SELECT COUNT(*) AS job_count,
+               COUNT(DISTINCT recipe_id) AS recipe_count,
+               COUNT(DISTINCT sn) AS device_count,
+               MIN(cook_start_time) AS first_time,
+               MAX(cook_start_time) AS last_time
+        FROM cook_jobs
+        WHERE recipe_id IS NOT NULL OR recipe_name IS NOT NULL
+        """
+    ) or {}
+    aggregate = recipe_usage_daily_local_stats(auto_seed=True)
+    usage_index = recipe_safety_usage_index_stats()
+    rows = fetch_all(
+        """
+        SELECT match_status,
+               COUNT(*) AS cache_count,
+               SUM(production_count) AS production_count,
+               SUM(device_count) AS device_count,
+               SUM(customer_count) AS customer_count,
+               MAX(last_success_at) AS last_success_at,
+               MIN(expires_at) AS next_expires_at,
+               SUM(CASE WHEN expires_at IS NOT NULL AND expires_at < NOW() THEN 1 ELSE 0 END) AS expired_count
+        FROM recipe_safety_usage_cache
+        GROUP BY match_status
+        ORDER BY cache_count DESC
+        """
+    )
+    total = 0
+    expired = 0
+    production_count = 0
+    device_count = 0
+    customer_count = 0
+    latest_success = None
+    next_expires = None
+    by_status = []
+    for row in rows:
+        count = int(row.get('cache_count') or 0)
+        total += count
+        expired += int(row.get('expired_count') or 0)
+        production_count += int(row.get('production_count') or 0)
+        device_count += int(row.get('device_count') or 0)
+        customer_count += int(row.get('customer_count') or 0)
+        if row.get('last_success_at') and (not latest_success or row.get('last_success_at') > latest_success):
+            latest_success = row.get('last_success_at')
+        if row.get('next_expires_at') and (not next_expires or row.get('next_expires_at') < next_expires):
+            next_expires = row.get('next_expires_at')
+        by_status.append({
+            'match_status': row.get('match_status') or '',
+            'cache_count': count,
+            'production_count': int(row.get('production_count') or 0),
+            'device_count': int(row.get('device_count') or 0),
+            'customer_count': int(row.get('customer_count') or 0),
+            'last_success_at': row.get('last_success_at'),
+            'next_expires_at': row.get('next_expires_at'),
+            'expired_count': int(row.get('expired_count') or 0),
+        })
+    return {
+        'total': total,
+        'expired_count': expired,
+        'fresh_count': max(0, total - expired),
+        'production_count': production_count,
+        'device_count': device_count,
+        'customer_count': customer_count,
+        'latest_success_at': latest_success,
+        'next_expires_at': next_expires,
+        'by_status': by_status,
+        'recent_prewarm_tasks': recipe_safety_usage_prewarm_recent(3),
+        'structured_usage': {
+            'job_count': int(structured.get('job_count') or 0),
+            'recipe_count': int(structured.get('recipe_count') or 0),
+            'device_count': int(structured.get('device_count') or 0),
+            'first_time': structured.get('first_time'),
+            'last_time': structured.get('last_time'),
+            'source': 'cook_jobs',
+            'scope_note': '仅统计已下载、解析并入库的日志包作业。',
+        },
+        'aggregate_usage': aggregate,
+        'usage_index': usage_index,
+        'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS,
+    }
+
+
+def attach_recipe_safety_usage_cache(rows):
+    if not rows:
+        return rows
+    recipe_ids = [str(row.get('recipe_id') or '').strip() for row in rows if row.get('recipe_id') is not None]
+    recipe_ids = [recipe_id for recipe_id in recipe_ids if recipe_id]
+    if not recipe_ids:
+        return rows
+    placeholders = ",".join(["%s"] * len(recipe_ids))
+    cache_rows = fetch_all(
+        f"""
+        SELECT recipe_id, match_status, production_count, device_count, customer_count,
+               last_success_at, updated_at, expires_at
+        FROM recipe_safety_usage_cache
+        WHERE days=%s AND recipe_id IN ({placeholders})
+        ORDER BY updated_at DESC
+        """,
+        tuple([MAX_RECIPE_SEARCH_DAYS] + recipe_ids),
+    )
+    now_dt = datetime.now().replace(microsecond=0)
+    by_recipe = {}
+    for cache in cache_rows:
+        recipe_id = str(cache.get('recipe_id') or '').strip()
+        if recipe_id and recipe_id not in by_recipe:
+            expires_at = cache.get('expires_at')
+            by_recipe[recipe_id] = {
+                'match_status': cache.get('match_status') or '',
+                'production_count': int(cache.get('production_count') or 0),
+                'device_count': int(cache.get('device_count') or 0),
+                'customer_count': int(cache.get('customer_count') or 0),
+                'last_success_at': cache.get('last_success_at'),
+                'updated_at': cache.get('updated_at'),
+                'expires_at': expires_at,
+                'stale': bool(expires_at and expires_at < now_dt),
+            }
+    missing_ids = [recipe_id for recipe_id in recipe_ids if recipe_id not in by_recipe]
+    if missing_ids:
+        index_placeholders = ",".join(["%s"] * len(missing_ids))
+        index_rows = fetch_all(
+            f"""
+            SELECT recipe_id,
+                   SUM(production_count) AS production_count,
+                   COUNT(DISTINCT sn) AS device_count,
+                   COUNT(DISTINCT COALESCE(CAST(company_id AS CHAR), customer_name)) AS customer_count,
+                   MAX(updated_at) AS updated_at
+            FROM recipe_safety_usage_index
+            WHERE days=%s AND recipe_id IN ({index_placeholders})
+            GROUP BY recipe_id
+            """,
+            tuple([MAX_RECIPE_SEARCH_DAYS] + missing_ids),
+        )
+        for index_row in index_rows:
+            recipe_id = str(index_row.get('recipe_id') or '').strip()
+            if recipe_id and recipe_id not in by_recipe:
+                by_recipe[recipe_id] = {
+                    'match_status': 'matched',
+                    'production_count': int(index_row.get('production_count') or 0),
+                    'device_count': int(index_row.get('device_count') or 0),
+                    'customer_count': int(index_row.get('customer_count') or 0),
+                    'last_success_at': index_row.get('updated_at'),
+                    'updated_at': index_row.get('updated_at'),
+                    'expires_at': None,
+                    'stale': False,
+                    'source': 'usage_index',
+                }
+    for row in rows:
+        row['usage_cache'] = by_recipe.get(str(row.get('recipe_id') or '').strip())
+    return rows
+
+
+def recipe_safety_usage_prewarm_task_from_row(row, items=None):
+    if not row:
+        return None
+    try:
+        filters = json.loads(row.get('filters_json') or '{}')
+    except Exception:
+        filters = {}
+    return {
+        'task_id': row.get('task_id'),
+        'status': row.get('status') or 'unknown',
+        'created_by': row.get('created_by') or '',
+        'created_at': row.get('created_at'),
+        'updated_at': row.get('updated_at'),
+        'started_at': row.get('started_at'),
+        'finished_at': row.get('finished_at'),
+        'current_stage': row.get('current_stage') or '',
+        'current_recipe_id': row.get('current_recipe_id') or '',
+        'current_recipe_name': row.get('current_recipe_name') or '',
+        'days': int(row.get('days') or MAX_RECIPE_SEARCH_DAYS),
+        'force_refresh': bool(row.get('force_refresh')),
+        'filters': filters,
+        'total_count': int(row.get('total_count') or 0),
+        'processed': int(row.get('processed') or 0),
+        'succeeded': int(row.get('succeeded') or 0),
+        'skipped': int(row.get('skipped') or 0),
+        'failed': int(row.get('failed') or 0),
+        'last_error': row.get('last_error') or '',
+        'items': items or [],
+        'persisted': True,
+    }
+
+
+def recipe_safety_usage_prewarm_item_from_row(row):
+    return {
+        'recipe_id': row.get('recipe_id'),
+        'recipe_name': row.get('recipe_name'),
+        'risk_level': row.get('risk_level'),
+        'risk_score': int(row.get('risk_score') or 0),
+        'cached': bool(row.get('cached')),
+        'cached_production_count': int(row.get('cached_production_count') or 0),
+        'status': row.get('status') or 'queued',
+        'match_status': row.get('match_status') or '',
+        'production_count': int(row.get('production_count') or 0),
+        'device_count': int(row.get('device_count') or 0),
+        'customer_count': int(row.get('customer_count') or 0),
+        'error_message': row.get('error_message') or '',
+        'updated_at': row.get('updated_at'),
+    }
+
+
+def recipe_safety_usage_prewarm_save_task(task):
+    if not task:
+        return
+    execute_local(
+        """
+        INSERT INTO recipe_safety_usage_prewarm_tasks(
+            task_id, status, created_by, created_at, updated_at, started_at, finished_at,
+            current_stage, current_recipe_id, current_recipe_name, days, force_refresh,
+            filters_json, total_count, processed, succeeded, skipped, failed, last_error
+        ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON DUPLICATE KEY UPDATE
+            status=VALUES(status),
+            updated_at=VALUES(updated_at),
+            started_at=VALUES(started_at),
+            finished_at=VALUES(finished_at),
+            current_stage=VALUES(current_stage),
+            current_recipe_id=VALUES(current_recipe_id),
+            current_recipe_name=VALUES(current_recipe_name),
+            days=VALUES(days),
+            force_refresh=VALUES(force_refresh),
+            filters_json=VALUES(filters_json),
+            total_count=VALUES(total_count),
+            processed=VALUES(processed),
+            succeeded=VALUES(succeeded),
+            skipped=VALUES(skipped),
+            failed=VALUES(failed),
+            last_error=VALUES(last_error)
+        """,
+        (
+            task.get('task_id'),
+            task.get('status') or 'queued',
+            task.get('created_by') or '',
+            task.get('created_at') or datetime.now().replace(microsecond=0),
+            task.get('updated_at') or datetime.now().replace(microsecond=0),
+            task.get('started_at'),
+            task.get('finished_at'),
+            task.get('current_stage') or '',
+            str(task.get('current_recipe_id') or '')[:64],
+            str(task.get('current_recipe_name') or '')[:255],
+            int(task.get('days') or MAX_RECIPE_SEARCH_DAYS),
+            1 if task.get('force_refresh') else 0,
+            json.dumps(task.get('filters') or {}, ensure_ascii=False, default=str),
+            int(task.get('total_count') or 0),
+            int(task.get('processed') or 0),
+            int(task.get('succeeded') or 0),
+            int(task.get('skipped') or 0),
+            int(task.get('failed') or 0),
+            str(task.get('last_error') or '')[:500],
+        ),
+    )
+
+
+def recipe_safety_usage_prewarm_save_item(task_id, item_index, item):
+    if not task_id or item is None:
+        return
+    now_dt = datetime.now().replace(microsecond=0)
+    execute_local(
+        """
+        INSERT INTO recipe_safety_usage_prewarm_items(
+            task_id, item_index, recipe_id, recipe_name, risk_level, risk_score,
+            cached, cached_production_count, status, match_status,
+            production_count, device_count, customer_count, error_message,
+            created_at, updated_at
+        ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON DUPLICATE KEY UPDATE
+            recipe_id=VALUES(recipe_id),
+            recipe_name=VALUES(recipe_name),
+            risk_level=VALUES(risk_level),
+            risk_score=VALUES(risk_score),
+            cached=VALUES(cached),
+            cached_production_count=VALUES(cached_production_count),
+            status=VALUES(status),
+            match_status=VALUES(match_status),
+            production_count=VALUES(production_count),
+            device_count=VALUES(device_count),
+            customer_count=VALUES(customer_count),
+            error_message=VALUES(error_message),
+            updated_at=VALUES(updated_at)
+        """,
+        (
+            task_id,
+            int(item_index or 0),
+            str(item.get('recipe_id') or '')[:64],
+            str(item.get('recipe_name') or '')[:255],
+            str(item.get('risk_level') or '')[:32],
+            int(item.get('risk_score') or 0),
+            1 if item.get('cached') else 0,
+            int(item.get('cached_production_count') or 0),
+            str(item.get('status') or 'queued')[:32],
+            str(item.get('match_status') or '')[:64],
+            int(item.get('production_count') or 0),
+            int(item.get('device_count') or 0),
+            int(item.get('customer_count') or 0),
+            str(item.get('error_message') or item.get('error') or '')[:500],
+            item.get('created_at') or now_dt,
+            item.get('updated_at') or now_dt,
+        ),
+    )
+
+
+def recipe_safety_usage_prewarm_persist(task):
+    if not task or not task.get('task_id'):
+        return
+    recipe_safety_usage_prewarm_save_task(task)
+    for index, item in enumerate(task.get('items') or []):
+        recipe_safety_usage_prewarm_save_item(task.get('task_id'), index, item)
+
+
+def recipe_safety_usage_prewarm_load_db(task_id, mark_orphan=False):
+    ensure_analytics_db()
+    row = fetch_one(
+        "SELECT * FROM recipe_safety_usage_prewarm_tasks WHERE task_id=%s",
+        (task_id,),
+    )
+    if not row:
+        return None
+    if mark_orphan and row.get('status') in ('queued', 'running'):
+        now_dt = datetime.now().replace(microsecond=0)
+        execute_local(
+            """
+            UPDATE recipe_safety_usage_prewarm_tasks
+            SET status='failed',
+                current_stage='任务进程已中断',
+                finished_at=%s,
+                updated_at=%s,
+                last_error='API 重启或任务进程丢失，后台预热已停止；可重新发起预热。'
+            WHERE task_id=%s AND status IN ('queued', 'running')
+            """,
+            (now_dt, now_dt, task_id),
+        )
+        row = fetch_one("SELECT * FROM recipe_safety_usage_prewarm_tasks WHERE task_id=%s", (task_id,))
+    item_rows = fetch_all(
+        """
+        SELECT *
+        FROM recipe_safety_usage_prewarm_items
+        WHERE task_id=%s
+        ORDER BY item_index ASC
+        """,
+        (task_id,),
+    )
+    return recipe_safety_usage_prewarm_task_from_row(
+        row,
+        [recipe_safety_usage_prewarm_item_from_row(item) for item in item_rows],
+    )
+
+
+def recipe_safety_usage_prewarm_recent(limit=5):
+    ensure_analytics_db()
+    rows = fetch_all(
+        """
+        SELECT *
+        FROM recipe_safety_usage_prewarm_tasks
+        ORDER BY created_at DESC
+        LIMIT %s
+        """,
+        (max(1, min(int(limit or 5), 20)),),
+    )
+    return [recipe_safety_usage_prewarm_task_from_row(row, []) for row in rows]
+
+
+def recipe_safety_usage_prewarm_payload(task_id):
+    snapshot = None
+    with RECIPE_SAFETY_USAGE_PREWARM_LOCK:
+        task = RECIPE_SAFETY_USAGE_PREWARM_TASKS.get(task_id)
+        if task:
+            snapshot = dict(task)
+            snapshot['items'] = [dict(item) for item in task.get('items', [])]
+    if snapshot:
+        return snapshot
+    return recipe_safety_usage_prewarm_load_db(task_id, mark_orphan=True)
+
+
+def recipe_safety_usage_prewarm_update(task_id, **updates):
+    snapshot = None
+    with RECIPE_SAFETY_USAGE_PREWARM_LOCK:
+        task = RECIPE_SAFETY_USAGE_PREWARM_TASKS.get(task_id)
+        if not task:
+            return None
+        task.update(updates)
+        task['updated_at'] = datetime.now().replace(microsecond=0)
+        snapshot = dict(task)
+        snapshot['items'] = [dict(item) for item in task.get('items', [])]
+    recipe_safety_usage_prewarm_persist(snapshot)
+    return snapshot
+
+
+def recipe_safety_usage_prewarm_worker(task_id):
+    recipe_safety_usage_prewarm_update(task_id, status='running', started_at=datetime.now().replace(microsecond=0), current_stage='开始预热')
+    task = recipe_safety_usage_prewarm_payload(task_id) or {}
+    days = int(task.get('days') or MAX_RECIPE_SEARCH_DAYS)
+    force_refresh = bool(task.get('force_refresh'))
+    items = task.get('items') or []
+    succeeded = skipped = failed = 0
+    for index, item in enumerate(items):
+        recipe_id = item.get('recipe_id')
+        recipe_name = item.get('recipe_name')
+        recipe_safety_usage_prewarm_update(
+            task_id,
+            current_stage='查询生产关联',
+            current_recipe_id=recipe_id,
+            current_recipe_name=recipe_name,
+            processed=index,
+        )
+        try:
+            cache_key = recipe_safety_usage_cache_key(recipe_id, recipe_name, days)
+            db_cached = None if force_refresh else load_recipe_safety_usage_db_cache(cache_key, allow_expired=False)
+            if db_cached:
+                item_status = 'skipped'
+                match_status = 'cache_hit'
+                summary = db_cached.get('summary') or {}
+                error_message = ''
+                skipped += 1
+            else:
+                result = recipe_safety_usage_lookup(recipe_id, recipe_name, days=days, force_refresh=force_refresh)
+                match_status = result.get('match_status') or 'unknown'
+                summary = result.get('summary') or {}
+                error_message = result.get('explanation') or ''
+                if match_status == 'query_failed':
+                    item_status = 'failed'
+                    failed += 1
+                else:
+                    item_status = 'completed'
+                    succeeded += 1
+            with RECIPE_SAFETY_USAGE_PREWARM_LOCK:
+                live = RECIPE_SAFETY_USAGE_PREWARM_TASKS.get(task_id)
+                if live and index < len(live.get('items', [])):
+                    live['items'][index].update({
+                        'status': item_status,
+                        'match_status': match_status,
+                        'production_count': int(summary.get('production_count') or 0),
+                        'device_count': int(summary.get('device_count') or 0),
+                        'customer_count': int(summary.get('customer_count') or 0),
+                        'error_message': str(error_message or '')[:240],
+                        'updated_at': datetime.now().replace(microsecond=0),
+                    })
+                    live.update({
+                        'processed': index + 1,
+                        'succeeded': succeeded,
+                        'skipped': skipped,
+                        'failed': failed,
+                        'last_error': str(error_message or '')[:500] if item_status == 'failed' else live.get('last_error', ''),
+                        'updated_at': datetime.now().replace(microsecond=0),
+                    })
+        except Exception as exc:
+            failed += 1
+            with RECIPE_SAFETY_USAGE_PREWARM_LOCK:
+                live = RECIPE_SAFETY_USAGE_PREWARM_TASKS.get(task_id)
+                if live and index < len(live.get('items', [])):
+                    live['items'][index].update({
+                        'status': 'failed',
+                        'match_status': 'exception',
+                        'error': str(exc)[:180],
+                        'error_message': str(exc)[:240],
+                        'updated_at': datetime.now().replace(microsecond=0),
+                    })
+                    live.update({
+                        'processed': index + 1,
+                        'failed': failed,
+                        'last_error': str(exc)[:500],
+                        'updated_at': datetime.now().replace(microsecond=0),
+                    })
+        latest_task = recipe_safety_usage_prewarm_payload(task_id)
+        if latest_task:
+            recipe_safety_usage_prewarm_persist(latest_task)
+        time.sleep(0.2)
+    final_status = 'completed' if failed == 0 else ('partial' if (succeeded or skipped) else 'failed')
+    recipe_safety_usage_prewarm_update(
+        task_id,
+        status=final_status,
+        current_stage='完成',
+        current_recipe_id='',
+        current_recipe_name='',
+        processed=len(items),
+        succeeded=succeeded,
+        skipped=skipped,
+        failed=failed,
+        finished_at=datetime.now().replace(microsecond=0),
+    )
+
+
+def start_recipe_safety_usage_prewarm_task(rows, username, days, force_refresh, filters):
+    task_id = str(uuid.uuid4())
+    now_dt = datetime.now().replace(microsecond=0)
+    items = []
+    for row in rows:
+        cache = row.get('usage_cache') or {}
+        items.append({
+            'recipe_id': row.get('recipe_id'),
+            'recipe_name': row.get('recipe_name'),
+            'risk_level': row.get('risk_level'),
+            'risk_score': int(row.get('risk_score') or 0),
+            'cached': bool(cache),
+            'cached_production_count': int(cache.get('production_count') or 0) if cache else 0,
+            'status': 'queued',
+        })
+    task = {
+        'task_id': task_id,
+        'status': 'queued',
+        'created_by': username,
+        'created_at': now_dt,
+        'updated_at': now_dt,
+        'started_at': None,
+        'finished_at': None,
+        'current_stage': '等待后台预热',
+        'current_recipe_id': '',
+        'current_recipe_name': '',
+        'days': int(days or MAX_RECIPE_SEARCH_DAYS),
+        'force_refresh': bool(force_refresh),
+        'filters': filters,
+        'total_count': len(items),
+        'processed': 0,
+        'succeeded': 0,
+        'skipped': 0,
+        'failed': 0,
+        'items': items,
+    }
+    with RECIPE_SAFETY_USAGE_PREWARM_LOCK:
+        RECIPE_SAFETY_USAGE_PREWARM_TASKS[task_id] = task
+        if len(RECIPE_SAFETY_USAGE_PREWARM_TASKS) > 30:
+            old_ids = sorted(RECIPE_SAFETY_USAGE_PREWARM_TASKS, key=lambda tid: RECIPE_SAFETY_USAGE_PREWARM_TASKS[tid].get('created_at') or now_dt)[:-30]
+            for old_id in old_ids:
+                RECIPE_SAFETY_USAGE_PREWARM_TASKS.pop(old_id, None)
+    recipe_safety_usage_prewarm_persist(task)
+    thread = threading.Thread(
+        target=recipe_safety_usage_prewarm_worker,
+        args=(task_id,),
+        name=f'zhiku-recipe-usage-{task_id[:8]}',
+        daemon=True,
+    )
+    thread.start()
+    return recipe_safety_usage_prewarm_payload(task_id)
+
+
+def retry_recipe_safety_usage_prewarm_task(task_id, username, limit=5, force_refresh=False, only_failed=True):
+    source_task = recipe_safety_usage_prewarm_load_db(task_id, mark_orphan=True)
+    if not source_task:
+        raise HTTPException(status_code=404, detail='原预热任务不存在')
+    if source_task.get('status') in ('queued', 'running'):
+        raise HTTPException(status_code=409, detail='原任务仍在运行，不能重复重试')
+    items = source_task.get('items') or []
+    if only_failed:
+        items = [item for item in items if item.get('status') == 'failed']
+    limit = max(1, min(int(limit or 5), RECIPE_SAFETY_USAGE_PREWARM_MAX))
+    items = items[:limit]
+    if not items:
+        raise HTTPException(status_code=400, detail='没有可重试的失败项')
+    rows = []
+    for item in items:
+        rows.append({
+            'recipe_id': item.get('recipe_id'),
+            'recipe_name': item.get('recipe_name'),
+            'risk_level': item.get('risk_level'),
+            'risk_score': item.get('risk_score') or 0,
+            'usage_cache': None,
+        })
+    filters = dict(source_task.get('filters') or {})
+    filters.update({
+        'retry_of': task_id,
+        'retry_only_failed': bool(only_failed),
+        'limit': limit,
+    })
+    days = int(source_task.get('days') or MAX_RECIPE_SEARCH_DAYS)
+    return start_recipe_safety_usage_prewarm_task(rows, username, days, force_refresh, filters)
+
+
+def recipe_usage_daily_key(recipe_id, recipe_name):
+    recipe_id_text = str(recipe_id or '').strip()
+    if recipe_id_text and recipe_id_text.lower() not in ('none', 'null', '0'):
+        return f'id:{recipe_id_text}'[:160]
+    name = re.sub(r'\s+', '', str(recipe_name or '').strip()).lower()
+    if name:
+        return f"name:{hashlib.sha1(name.encode('utf-8')).hexdigest()}"[:160]
+    return ''
+
+
+def recipe_usage_day_text(value):
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    text = str(value)[:10]
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except Exception:
+        return None
+    return text
+
+
+def refresh_recipe_usage_daily_local(start_day=None, end_day=None):
+    if not ensure_analytics_db():
+        return {'refreshed': False, 'reason': 'analytics_db_unavailable', 'rows': 0}
+    start_text = recipe_usage_day_text(start_day)
+    end_text = recipe_usage_day_text(end_day)
+    if not start_text or not end_text:
+        bounds = fetch_one(
+            """
+            SELECT MIN(DATE(cook_start_time)) AS start_day,
+                   MAX(DATE(cook_start_time)) AS end_day
+            FROM cook_jobs
+            WHERE cook_start_time IS NOT NULL
+            """
+        ) or {}
+        start_text = start_text or recipe_usage_day_text(bounds.get('start_day'))
+        end_text = end_text or recipe_usage_day_text(bounds.get('end_day'))
+    if not start_text or not end_text:
+        return {'refreshed': False, 'reason': 'no_cook_jobs', 'rows': 0}
+    if end_text < start_text:
+        start_text, end_text = end_text, start_text
+
+    rows = fetch_all(
+        """
+        SELECT DATE(cj.cook_start_time) AS day,
+               cj.recipe_id,
+               cj.recipe_name,
+               cj.sn,
+               COUNT(*) AS production_count,
+               MIN(cj.cook_start_time) AS first_time,
+               MAX(cj.cook_start_time) AS last_time,
+               SUM(COALESCE(cj.duration_seconds, 0)) AS total_duration_seconds,
+               MAX(cj.max_pot_temp) AS max_pot_temp,
+               AVG(cj.max_pot_temp) AS avg_max_pot_temp,
+               SUM(COALESCE(cj.sample_count, 0)) AS temperature_sample_count,
+               SUM(COALESCE(cj.android_action_count, 0)) AS action_event_count,
+               SUM(COALESCE(pe.power_count, 0)) AS power_event_count
+        FROM cook_jobs cj
+        LEFT JOIN (
+            SELECT cook_job_id, COUNT(*) AS power_count
+            FROM cook_power_events
+            GROUP BY cook_job_id
+        ) pe ON pe.cook_job_id = cj.id
+        WHERE cj.cook_start_time IS NOT NULL
+          AND DATE(cj.cook_start_time) >= %s
+          AND DATE(cj.cook_start_time) <= %s
+          AND (cj.recipe_id IS NOT NULL OR cj.recipe_name IS NOT NULL)
+        GROUP BY DATE(cj.cook_start_time), cj.recipe_id, cj.recipe_name, cj.sn
+        """,
+        (start_text, end_text),
+    )
+    now_dt = datetime.now().replace(microsecond=0)
+    values = []
+    for row in rows:
+        key = recipe_usage_daily_key(row.get('recipe_id'), row.get('recipe_name'))
+        if not key or not row.get('sn'):
+            continue
+        values.append((
+            row.get('day'),
+            key,
+            str(row.get('recipe_id') or '')[:64],
+            str(row.get('recipe_name') or '')[:255],
+            str(row.get('sn') or '')[:64],
+            int(row.get('production_count') or 0),
+            row.get('first_time'),
+            row.get('last_time'),
+            int(row.get('total_duration_seconds') or 0),
+            row.get('max_pot_temp'),
+            row.get('avg_max_pot_temp'),
+            int(row.get('temperature_sample_count') or 0),
+            int(row.get('action_event_count') or 0),
+            int(row.get('power_event_count') or 0),
+            int(row.get('production_count') or 0),
+            now_dt,
+        ))
+    execute_local(
+        "DELETE FROM recipe_usage_daily_local WHERE day >= %s AND day <= %s",
+        (start_text, end_text),
+    )
+    executemany_local(
+        """
+        INSERT INTO recipe_usage_daily_local(
+            day, recipe_key, recipe_id, recipe_name, sn, production_count,
+            first_time, last_time, total_duration_seconds, max_pot_temp,
+            avg_max_pot_temp, temperature_sample_count, action_event_count,
+            power_event_count, source_job_count, updated_at
+        ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """,
+        values,
+    )
+    return {
+        'refreshed': True,
+        'start_day': start_text,
+        'end_day': end_text,
+        'rows': len(values),
+        'source_rows': len(rows),
+    }
+
+
+def refresh_recipe_usage_daily_local_for_file(sn, file_id):
+    if not sn or not file_id or not ensure_analytics_db():
+        return {'refreshed': False, 'reason': 'missing_file'}
+    bounds = fetch_one(
+        """
+        SELECT MIN(DATE(cook_start_time)) AS start_day,
+               MAX(DATE(cook_start_time)) AS end_day
+        FROM cook_jobs
+        WHERE sn=%s AND source_file_id=%s AND cook_start_time IS NOT NULL
+        """,
+        (sn, file_id),
+    ) or {}
+    if not bounds.get('start_day') or not bounds.get('end_day'):
+        return {'refreshed': False, 'reason': 'no_file_cook_jobs'}
+    return refresh_recipe_usage_daily_local(bounds.get('start_day'), bounds.get('end_day'))
+
+
+def recipe_usage_daily_local_stats(auto_seed=False):
+    if not ensure_analytics_db():
+        return {'enabled': False, 'row_count': 0}
+    row = fetch_one(
+        """
+        SELECT COUNT(*) AS row_count,
+               SUM(production_count) AS production_count,
+               COUNT(DISTINCT recipe_key) AS recipe_count,
+               COUNT(DISTINCT sn) AS device_count,
+               MIN(day) AS first_day,
+               MAX(day) AS last_day,
+               MAX(updated_at) AS updated_at
+        FROM recipe_usage_daily_local
+        """
+    ) or {}
+    if auto_seed and int(row.get('row_count') or 0) == 0:
+        cook_count = fetch_one("SELECT COUNT(*) AS cnt FROM cook_jobs WHERE cook_start_time IS NOT NULL") or {}
+        if int(cook_count.get('cnt') or 0) > 0:
+            refresh_recipe_usage_daily_local()
+            row = fetch_one(
+                """
+                SELECT COUNT(*) AS row_count,
+                       SUM(production_count) AS production_count,
+                       COUNT(DISTINCT recipe_key) AS recipe_count,
+                       COUNT(DISTINCT sn) AS device_count,
+                       MIN(day) AS first_day,
+                       MAX(day) AS last_day,
+                       MAX(updated_at) AS updated_at
+                FROM recipe_usage_daily_local
+                """
+            ) or {}
+    return {
+        'enabled': True,
+        'row_count': int(row.get('row_count') or 0),
+        'production_count': int(row.get('production_count') or 0),
+        'recipe_count': int(row.get('recipe_count') or 0),
+        'device_count': int(row.get('device_count') or 0),
+        'first_day': row.get('first_day'),
+        'last_day': row.get('last_day'),
+        'updated_at': row.get('updated_at'),
+        'source': 'recipe_usage_daily_local',
+    }
+
+
+def recipe_safety_device_meta_by_sns(sns):
+    unique_sns = []
+    seen = set()
+    for sn in sns or []:
+        text = str(sn or '').strip()
+        if text and text not in seen:
+            unique_sns.append(text)
+            seen.add(text)
+    if not unique_sns:
+        return {}
+    rows = []
+    try:
+        for index in range(0, len(unique_sns), 80):
+            chunk = unique_sns[index:index + 80]
+            placeholders = ",".join(["%s"] * len(chunk))
+            rows.extend(fetch_all(
+                f"""
+                SELECT r.machinecode AS sn,
+                       r.company_id,
+                       r.name AS device_name,
+                       r.latest_update_package AS version,
+                       COALESCE(c.common_name, c.company_name, r.name, '未知客户') AS customer_name,
+                       COALESCE(c.geo_cityname, c.geo_pname, c.area_code, '') AS region
+                FROM btyc.sop_robot r
+                LEFT JOIN btyc.ums_company c ON r.company_id = c.id
+                WHERE r.machinecode IN ({placeholders})
+                """,
+                tuple(chunk),
+                source=True,
+                database='btyc',
+            ))
+    except Exception:
+        return {}
+    return {str(row.get('sn') or '').strip(): row for row in rows if row.get('sn')}
+
+
+def recipe_safety_usage_lookup_local_aggregate(recipe_id, recipe_name, days=None):
+    if not ensure_analytics_db():
+        return None
+    recipe_usage_daily_local_stats(auto_seed=True)
+    days = min(int(days or MAX_RECIPE_SEARCH_DAYS), MAX_RECIPE_SEARCH_DAYS)
+    end_dt = datetime.now().replace(microsecond=0)
+    start_dt = (end_dt - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0)
+    start_day = start_dt.date().isoformat()
+    end_day = end_dt.date().isoformat()
+    recipe_id_text = str(recipe_id or '').strip()
+    clean_name = (recipe_name or '').strip()
+    match_clauses = []
+    match_args = []
+    if recipe_id_text.isdigit():
+        match_clauses.append("(recipe_id=%s OR recipe_key=%s)")
+        match_args.extend([recipe_id_text, recipe_usage_daily_key(recipe_id_text, '')])
+    if clean_name:
+        match_clauses.append("(recipe_name=%s OR recipe_key=%s)")
+        match_args.extend([clean_name, recipe_usage_daily_key('', clean_name)])
+    if not match_clauses:
+        return None
+    where_sql = f"day >= %s AND day <= %s AND ({' OR '.join(match_clauses)})"
+    args = [start_day, end_day] + match_args
+    summary = fetch_one(
+        f"""
+        SELECT SUM(production_count) AS production_count,
+               COUNT(DISTINCT sn) AS device_count,
+               MIN(first_time) AS first_time,
+               MAX(last_time) AS last_time,
+               ROUND(SUM(total_duration_seconds) / NULLIF(SUM(production_count), 0), 1) AS avg_duration_seconds,
+               MAX(max_pot_temp) AS max_pot_temp,
+               ROUND(
+                   SUM(CASE WHEN avg_max_pot_temp IS NULL THEN 0 ELSE avg_max_pot_temp * production_count END)
+                   / NULLIF(SUM(CASE WHEN avg_max_pot_temp IS NULL THEN 0 ELSE production_count END), 0),
+                   1
+               ) AS avg_max_pot_temp,
+               SUM(temperature_sample_count) AS temperature_sample_count,
+               SUM(action_event_count) AS action_event_count,
+               SUM(power_event_count) AS power_event_count,
+               SUM(source_job_count) AS source_job_count
+        FROM recipe_usage_daily_local
+        WHERE {where_sql}
+        """,
+        tuple(args),
+    ) or {}
+    production_count = int(summary.get('production_count') or 0)
+    if production_count <= 0:
+        return None
+
+    device_rows = fetch_all(
+        f"""
+        SELECT sn,
+               SUM(production_count) AS production_count,
+               MIN(first_time) AS first_time,
+               MAX(last_time) AS last_time,
+               MAX(max_pot_temp) AS max_pot_temp,
+               ROUND(SUM(total_duration_seconds) / NULLIF(SUM(production_count), 0), 1) AS avg_duration_seconds,
+               SUM(temperature_sample_count) AS temperature_sample_count,
+               SUM(power_event_count) AS power_event_count
+        FROM recipe_usage_daily_local
+        WHERE {where_sql}
+        GROUP BY sn
+        ORDER BY production_count DESC, last_time DESC
+        LIMIT 80
+        """,
+        tuple(args),
+    )
+    sn_meta = recipe_safety_device_meta_by_sns([row.get('sn') for row in device_rows])
+    devices = []
+    customer_bucket = {}
+    for row in device_rows:
+        sn = str(row.get('sn') or '').strip()
+        meta = sn_meta.get(sn) or {}
+        company_id = meta.get('company_id') or 0
+        customer_name = meta.get('customer_name') or meta.get('device_name') or '未知客户'
+        region = meta.get('region') or ''
+        devices.append({
+            'sn': sn,
+            'customer_name': customer_name,
+            'region': region,
+            'version': meta.get('version') or '',
+            'production_count': int(row.get('production_count') or 0),
+            'first_time': row.get('first_time'),
+            'last_time': row.get('last_time'),
+            'max_pot_temp': row.get('max_pot_temp'),
+            'avg_duration_seconds': row.get('avg_duration_seconds'),
+            'temperature_sample_count': int(row.get('temperature_sample_count') or 0),
+            'power_event_count': int(row.get('power_event_count') or 0),
+            'data_source': 'local_daily_aggregate',
+        })
+        key = str(company_id or f'unknown:{customer_name}')
+        bucket = customer_bucket.setdefault(key, {
+            'company_id': company_id,
+            'customer_name': customer_name,
+            'region': region,
+            'production_count': 0,
+            'device_count': 0,
+            'first_time': None,
+            'last_time': None,
+        })
+        bucket['production_count'] += int(row.get('production_count') or 0)
+        bucket['device_count'] += 1
+        if row.get('first_time') and (not bucket['first_time'] or row.get('first_time') < bucket['first_time']):
+            bucket['first_time'] = row.get('first_time')
+        if row.get('last_time') and (not bucket['last_time'] or row.get('last_time') > bucket['last_time']):
+            bucket['last_time'] = row.get('last_time')
+
+    job_match_clauses = []
+    job_match_args = []
+    if recipe_id_text.isdigit():
+        job_match_clauses.append("cj.recipe_id=%s")
+        job_match_args.append(recipe_id_text)
+    if clean_name:
+        job_match_clauses.append("cj.recipe_name=%s")
+        job_match_args.append(clean_name)
+    recent_logs = []
+    if job_match_clauses:
+        job_where = f"cj.cook_start_time >= %s AND cj.cook_start_time <= %s AND ({' OR '.join(job_match_clauses)})"
+        recent_rows = fetch_all(
+            f"""
+            SELECT cj.id, cj.sn, cj.recipe_id, cj.recipe_name, cj.cook_start_time,
+                   cj.cook_end_time, cj.duration_seconds, cj.max_pot_temp, cj.source_file_id
+            FROM cook_jobs cj
+            WHERE {job_where}
+            ORDER BY cj.cook_start_time DESC
+            LIMIT 50
+            """,
+            tuple([start_dt, end_dt] + job_match_args),
+        )
+        recent_meta = recipe_safety_device_meta_by_sns([row.get('sn') for row in recent_rows])
+        for row in recent_rows:
+            sn = str(row.get('sn') or '').strip()
+            meta = recent_meta.get(sn) or sn_meta.get(sn) or {}
+            recent_logs.append({
+                'id': row.get('id'),
+                'sn': sn,
+                'recipe_id': row.get('recipe_id'),
+                'recipe_name': row.get('recipe_name'),
+                'create_time': row.get('cook_start_time'),
+                'end_time': row.get('cook_end_time'),
+                'duration_seconds': row.get('duration_seconds'),
+                'customer_name': meta.get('customer_name') or meta.get('device_name') or '未知客户',
+                'region': meta.get('region') or '',
+                'max_pot_temp': row.get('max_pot_temp'),
+                'source_file_id': row.get('source_file_id'),
+                'data_source': 'structured_db',
+            })
+
+    return {
+        'source': 'local_daily_aggregate',
+        'match_status': 'matched',
+        'match_strategy': 'recipe_usage_daily_local_recipe_id_or_name',
+        'start_date': start_day,
+        'end_date': end_day,
+        'summary': {
+            'production_count': production_count,
+            'device_count': int(summary.get('device_count') or 0),
+            'customer_count': len(customer_bucket),
+            'first_time': summary.get('first_time'),
+            'last_time': summary.get('last_time'),
+            'avg_duration_seconds': summary.get('avg_duration_seconds'),
+            'max_pot_temp': summary.get('max_pot_temp'),
+            'avg_max_pot_temp': round(float(summary.get('avg_max_pot_temp') or 0), 1) if summary.get('avg_max_pot_temp') is not None else None,
+            'temperature_sample_count': int(summary.get('temperature_sample_count') or 0),
+            'action_event_count': int(summary.get('action_event_count') or 0),
+            'power_event_count': int(summary.get('power_event_count') or 0),
+            'source_job_count': int(summary.get('source_job_count') or 0),
+        },
+        'devices': devices,
+        'customers': sorted(customer_bucket.values(), key=lambda row: row.get('production_count') or 0, reverse=True)[:50],
+        'recent_logs': recent_logs,
+        'explanation': '优先命中云端本地按日菜谱聚合表；该结果来自已下载、解析并入库的日志包聚合，适合高频复用和跨人查询。',
+        'cache': {'hit': False, 'source': 'local_daily_aggregate', 'created_at': time.time(), 'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS},
+        'coverage': {
+            'scope': 'parsed_log_packages_daily_aggregate',
+            'complete': False,
+            'note': '本地日聚合表只覆盖已结构化入库日志；缺口可通过日志生命周期补齐。',
+        },
+    }
+
+
+def recipe_safety_usage_lookup_local_structured(recipe_id, recipe_name, days=None):
+    if not ensure_analytics_db():
+        return None
+    aggregate_result = recipe_safety_usage_lookup_local_aggregate(recipe_id, recipe_name, days=days)
+    if aggregate_result:
+        return aggregate_result
+    days = min(int(days or MAX_RECIPE_SEARCH_DAYS), MAX_RECIPE_SEARCH_DAYS)
+    end_dt = datetime.now().replace(microsecond=0)
+    start_dt = (end_dt - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0)
+    recipe_conditions = []
+    recipe_args = []
+    recipe_id_text = str(recipe_id or '').strip()
+    clean_name = (recipe_name or '').strip()
+    if recipe_id_text.isdigit():
+        recipe_conditions.append("cj.recipe_id=%s")
+        recipe_args.append(int(recipe_id_text))
+    if clean_name:
+        recipe_conditions.append("cj.recipe_name=%s")
+        recipe_args.append(clean_name)
+    if not recipe_conditions:
+        return None
+
+    where_sql = f"cj.cook_start_time >= %s AND cj.cook_start_time <= %s AND ({' OR '.join(recipe_conditions)})"
+    args = [start_dt, end_dt] + recipe_args
+    summary = fetch_one(
+        f"""
+        SELECT COUNT(*) AS production_count,
+               COUNT(DISTINCT cj.sn) AS device_count,
+               MIN(cj.cook_start_time) AS first_time,
+               MAX(cj.cook_start_time) AS last_time,
+               ROUND(AVG(cj.duration_seconds), 1) AS avg_duration_seconds,
+               MAX(cj.max_pot_temp) AS max_pot_temp,
+               AVG(cj.max_pot_temp) AS avg_max_pot_temp,
+               SUM(cj.sample_count) AS temperature_sample_count,
+               SUM(cj.android_action_count) AS action_event_count
+        FROM cook_jobs cj
+        WHERE {where_sql}
+        """,
+        tuple(args),
+    ) or {}
+    production_count = int(summary.get('production_count') or 0)
+    if production_count <= 0:
+        return None
+
+    device_rows = fetch_all(
+        f"""
+        SELECT cj.sn,
+               COUNT(*) AS production_count,
+               MIN(cj.cook_start_time) AS first_time,
+               MAX(cj.cook_start_time) AS last_time,
+               MAX(cj.max_pot_temp) AS max_pot_temp,
+               ROUND(AVG(cj.duration_seconds), 1) AS avg_duration_seconds
+        FROM cook_jobs cj
+        WHERE {where_sql}
+        GROUP BY cj.sn
+        ORDER BY production_count DESC, last_time DESC
+        LIMIT 80
+        """,
+        tuple(args),
+    )
+    sn_meta = recipe_safety_device_meta_by_sns([row.get('sn') for row in device_rows])
+    devices = []
+    customer_bucket = {}
+    for row in device_rows:
+        sn = str(row.get('sn') or '').strip()
+        meta = sn_meta.get(sn) or {}
+        company_id = meta.get('company_id') or 0
+        customer_name = meta.get('customer_name') or meta.get('device_name') or '未知客户'
+        region = meta.get('region') or ''
+        devices.append({
+            'sn': sn,
+            'customer_name': customer_name,
+            'region': region,
+            'version': meta.get('version') or '',
+            'production_count': int(row.get('production_count') or 0),
+            'first_time': row.get('first_time'),
+            'last_time': row.get('last_time'),
+            'max_pot_temp': row.get('max_pot_temp'),
+            'avg_duration_seconds': row.get('avg_duration_seconds'),
+            'data_source': 'structured_db',
+        })
+        key = str(company_id or f'unknown:{customer_name}')
+        bucket = customer_bucket.setdefault(key, {
+            'company_id': company_id,
+            'customer_name': customer_name,
+            'region': region,
+            'production_count': 0,
+            'device_count': 0,
+            'first_time': None,
+            'last_time': None,
+        })
+        bucket['production_count'] += int(row.get('production_count') or 0)
+        bucket['device_count'] += 1
+        if row.get('first_time') and (not bucket['first_time'] or row.get('first_time') < bucket['first_time']):
+            bucket['first_time'] = row.get('first_time')
+        if row.get('last_time') and (not bucket['last_time'] or row.get('last_time') > bucket['last_time']):
+            bucket['last_time'] = row.get('last_time')
+
+    recent_rows = fetch_all(
+        f"""
+        SELECT cj.id, cj.sn, cj.recipe_id, cj.recipe_name, cj.cook_start_time,
+               cj.cook_end_time, cj.duration_seconds, cj.max_pot_temp, cj.source_file_id
+        FROM cook_jobs cj
+        WHERE {where_sql}
+        ORDER BY cj.cook_start_time DESC
+        LIMIT 50
+        """,
+        tuple(args),
+    )
+    recent_logs = []
+    for row in recent_rows:
+        sn = str(row.get('sn') or '').strip()
+        meta = sn_meta.get(sn) or {}
+        recent_logs.append({
+            'id': row.get('id'),
+            'sn': sn,
+            'recipe_id': row.get('recipe_id'),
+            'recipe_name': row.get('recipe_name'),
+            'create_time': row.get('cook_start_time'),
+            'end_time': row.get('cook_end_time'),
+            'duration_seconds': row.get('duration_seconds'),
+            'customer_name': meta.get('customer_name') or meta.get('device_name') or '未知客户',
+            'region': meta.get('region') or '',
+            'max_pot_temp': row.get('max_pot_temp'),
+            'source_file_id': row.get('source_file_id'),
+            'data_source': 'structured_db',
+        })
+
+    return {
+        'source': 'structured_db',
+        'match_status': 'matched',
+        'match_strategy': 'local_cook_jobs_recipe_id_or_exact_name',
+        'start_date': start_dt.date().isoformat(),
+        'end_date': end_dt.date().isoformat(),
+        'summary': {
+            'production_count': production_count,
+            'device_count': int(summary.get('device_count') or 0),
+            'customer_count': len(customer_bucket),
+            'first_time': summary.get('first_time'),
+            'last_time': summary.get('last_time'),
+            'avg_duration_seconds': summary.get('avg_duration_seconds'),
+            'max_pot_temp': summary.get('max_pot_temp'),
+            'avg_max_pot_temp': round(float(summary.get('avg_max_pot_temp') or 0), 1) if summary.get('avg_max_pot_temp') is not None else None,
+            'temperature_sample_count': int(summary.get('temperature_sample_count') or 0),
+            'action_event_count': int(summary.get('action_event_count') or 0),
+        },
+        'devices': devices,
+        'customers': sorted(customer_bucket.values(), key=lambda row: row.get('production_count') or 0, reverse=True)[:50],
+        'recent_logs': recent_logs,
+        'explanation': '优先命中云端本地结构化日志库；该结果只覆盖已下载、解析并入库的日志包，未覆盖历史仍可通过日志补齐或源库刷新补全。',
+        'cache': {'hit': False, 'source': 'structured_db', 'created_at': time.time(), 'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS},
+        'coverage': {
+            'scope': 'parsed_log_packages_only',
+            'complete': False,
+            'note': '本地结构化结果用于快速复用已解析日志，不代表全量生产库。',
+        },
+    }
+
+
+def recipe_safety_usage_lookup(recipe_id, recipe_name, days=None, force_refresh=False):
+    """On-demand production-log linkage for one recipe safety record.
+
+    Keep this out of the list API: one source query per opened recipe detail is
+    acceptable and cacheable; doing it for every list row would pressure source DB.
+    """
+    days = min(int(days or MAX_RECIPE_SEARCH_DAYS), MAX_RECIPE_SEARCH_DAYS)
+    key = recipe_safety_usage_cache_key(recipe_id, recipe_name, days)
+    now_ts = time.time()
+    cached = RECIPE_SAFETY_USAGE_CACHE.get(key)
+    deferred_cached = None
+    if not force_refresh and cached and now_ts - cached.get('created_at', 0) < RECIPE_SEARCH_CACHE_TTL_SECONDS:
+        result = dict(cached['result'])
+        result['cache'] = {'hit': True, 'source': 'memory', 'created_at': cached['created_at'], 'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS}
+        if result.get('match_status') == 'matched' or int((result.get('summary') or {}).get('production_count') or 0) > 0:
+            return result
+        deferred_cached = result
+    if not force_refresh:
+        db_cached = load_recipe_safety_usage_db_cache(key, allow_expired=False)
+        if db_cached and (db_cached.get('match_status') == 'matched' or int((db_cached.get('summary') or {}).get('production_count') or 0) > 0):
+            RECIPE_SAFETY_USAGE_CACHE[key] = {'created_at': now_ts, 'result': db_cached}
+            return db_cached
+        indexed_result = recipe_safety_usage_lookup_index(recipe_id, recipe_name, days=days)
+        if indexed_result:
+            RECIPE_SAFETY_USAGE_CACHE[key] = {'created_at': now_ts, 'result': indexed_result}
+            return indexed_result
+        if db_cached:
+            deferred_cached = db_cached
+        local_result = recipe_safety_usage_lookup_local_structured(recipe_id, recipe_name, days=days)
+        if local_result:
+            save_recipe_safety_usage_db_cache(key, recipe_id, recipe_name, days, local_result)
+            RECIPE_SAFETY_USAGE_CACHE[key] = {'created_at': now_ts, 'result': local_result}
+            return local_result
+        if deferred_cached:
+            return deferred_cached
+
+    end_dt = datetime.now().replace(microsecond=0)
+    start_dt = (end_dt - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0)
+    clean_name = (recipe_name or '').strip()
+    recipe_conditions = []
+    recipe_args = []
+    recipe_id_text = str(recipe_id or '').strip()
+    if recipe_id_text.isdigit():
+        recipe_conditions.append("l.recipe_id=%s")
+        recipe_args.append(int(recipe_id_text))
+    elif clean_name:
+        recipe_conditions.append("(l.recipe_name=%s OR mr.name=%s)")
+        recipe_args.extend([clean_name, clean_name])
+    use_recipe_name_join = bool(clean_name and not recipe_id_text.isdigit())
+    recipe_join_sql = "LEFT JOIN manage_backend.main_recipe mr ON l.recipe_id = mr.id" if use_recipe_name_join else ""
+    if not recipe_conditions:
+        return {
+            'source': 'source_db',
+            'match_status': 'no_recipe_key',
+            'summary': {'production_count': 0, 'device_count': 0, 'customer_count': 0},
+            'devices': [],
+            'customers': [],
+            'recent_logs': [],
+            'start_date': start_dt.date().isoformat(),
+            'end_date': end_dt.date().isoformat(),
+            'explanation': '菜谱缺少可关联的 ID 或名称',
+        }
+
+    where_sql = f"l.create_time >= %s AND l.create_time <= %s AND ({' OR '.join(recipe_conditions)})"
+    args = [start_dt, end_dt] + recipe_args
+    try:
+        summary = fetch_one(
+            f"""
+            SELECT COUNT(*) AS production_count,
+                   COUNT(DISTINCT l.sn) AS device_count,
+                   COUNT(DISTINCT r.company_id) AS customer_count,
+                   MIN(l.create_time) AS first_time,
+                   MAX(l.create_time) AS last_time,
+                   ROUND(AVG(CAST(l.time AS SIGNED)), 1) AS avg_duration_seconds
+            FROM btyc.sop_machinelog l
+            LEFT JOIN btyc.sop_robot r ON l.sn = r.machinecode
+            {recipe_join_sql}
+            WHERE {where_sql}
+            """,
+            tuple(args),
+            source=True,
+            database='btyc',
+        ) or {}
+        devices = fetch_all(
+            f"""
+            SELECT l.sn,
+                   MAX(r.company_id) AS company_id,
+                   COALESCE(MAX(c.common_name), MAX(c.company_name), MAX(r.name), '未知客户') AS customer_name,
+                   COALESCE(MAX(c.geo_cityname), MAX(c.geo_pname), MAX(c.area_code), '') AS region,
+                   MAX(r.latest_update_package) AS version,
+                   COUNT(*) AS production_count,
+                   MIN(l.create_time) AS first_time,
+                   MAX(l.create_time) AS last_time
+            FROM btyc.sop_machinelog l
+            LEFT JOIN btyc.sop_robot r ON l.sn = r.machinecode
+            LEFT JOIN btyc.ums_company c ON r.company_id = c.id
+            {recipe_join_sql}
+            WHERE {where_sql}
+            GROUP BY l.sn
+            ORDER BY production_count DESC, last_time DESC
+            LIMIT 80
+            """,
+            tuple(args),
+            source=True,
+            database='btyc',
+        )
+        customers = fetch_all(
+            f"""
+            SELECT COALESCE(r.company_id, 0) AS company_id,
+                   COALESCE(MAX(c.common_name), MAX(c.company_name), '未知客户') AS customer_name,
+                   COALESCE(MAX(c.geo_cityname), MAX(c.geo_pname), MAX(c.area_code), '') AS region,
+                   COUNT(*) AS production_count,
+                   COUNT(DISTINCT l.sn) AS device_count,
+                   MIN(l.create_time) AS first_time,
+                   MAX(l.create_time) AS last_time
+            FROM btyc.sop_machinelog l
+            LEFT JOIN btyc.sop_robot r ON l.sn = r.machinecode
+            LEFT JOIN btyc.ums_company c ON r.company_id = c.id
+            {recipe_join_sql}
+            WHERE {where_sql}
+            GROUP BY COALESCE(r.company_id, 0)
+            ORDER BY production_count DESC, last_time DESC
+            LIMIT 50
+            """,
+            tuple(args),
+            source=True,
+            database='btyc',
+        )
+        recent_logs = fetch_all(
+            f"""
+            SELECT l.id, l.sn, l.recipe_id, l.recipe_name, l.create_time, l.end_time,
+                   l.time AS duration_seconds,
+                   COALESCE(c.common_name, c.company_name, r.name, '未知客户') AS customer_name,
+                   COALESCE(c.geo_cityname, c.geo_pname, c.area_code, '') AS region
+            FROM btyc.sop_machinelog l
+            LEFT JOIN btyc.sop_robot r ON l.sn = r.machinecode
+            LEFT JOIN btyc.ums_company c ON r.company_id = c.id
+            {recipe_join_sql}
+            WHERE {where_sql}
+            ORDER BY l.create_time DESC
+            LIMIT 50
+            """,
+            tuple(args),
+            source=True,
+            database='btyc',
+        )
+        result = {
+            'source': 'source_db',
+            'match_status': 'matched' if int(summary.get('production_count') or 0) else 'no_match',
+            'match_strategy': 'recipe_id_exact' if recipe_id_text.isdigit() else 'recipe_name_exact',
+            'start_date': start_dt.date().isoformat(),
+            'end_date': end_dt.date().isoformat(),
+            'summary': {
+                'production_count': int(summary.get('production_count') or 0),
+                'device_count': int(summary.get('device_count') or 0),
+                'customer_count': int(summary.get('customer_count') or 0),
+                'first_time': summary.get('first_time'),
+                'last_time': summary.get('last_time'),
+                'avg_duration_seconds': summary.get('avg_duration_seconds'),
+            },
+            'devices': devices,
+            'customers': customers,
+            'recent_logs': recent_logs,
+            'explanation': '最近 180 天按菜谱 ID 或精确菜名关联生产日志；列表页清洗源统计不等同于真实生产覆盖。',
+            'cache': {'hit': False, 'created_at': now_ts, 'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS},
+        }
+        save_recipe_safety_usage_db_cache(key, recipe_id, recipe_name, days, result)
+    except Exception as exc:
+        stale_cached = load_recipe_safety_usage_db_cache(key, allow_expired=True)
+        if stale_cached:
+            stale_cached['cache'] = {
+                **(stale_cached.get('cache') or {}),
+                'hit': True,
+                'source': 'local_db',
+                'stale': True,
+                'fallback_reason': str(exc)[:160],
+            }
+            result = stale_cached
+        else:
+            result = {
+                'source': 'source_db',
+                'match_status': 'query_failed',
+                'start_date': start_dt.date().isoformat(),
+                'end_date': end_dt.date().isoformat(),
+                'summary': {'production_count': 0, 'device_count': 0, 'customer_count': 0},
+                'devices': [],
+                'customers': [],
+                'recent_logs': [],
+                'explanation': f'生产日志关联查询失败：{str(exc)[:160]}',
+                'cache': {'hit': False, 'created_at': now_ts, 'ttl_seconds': RECIPE_SEARCH_CACHE_TTL_SECONDS},
+            }
+    result_cache = result.get('cache') or {}
+    if result.get('match_status') != 'query_failed' or result_cache.get('stale'):
+        RECIPE_SAFETY_USAGE_CACHE[key] = {'created_at': now_ts, 'result': result}
+    return result
+
+
+def recipe_safety_summary_query(batch_id=None, risk_level='', rule_code='', rule_codes='', keyword='', category='', min_production_count=0, min_power_w=0, only_review=False, limit=200, offset=0):
+    ensure_analytics_db()
+    batch_id = int(batch_id or latest_recipe_safety_batch_id() or 0)
+    if not batch_id:
+        return {'batch_id': None, 'total': 0, 'items': [], 'overview': {}}
+    clauses = ["s.batch_id=%s"]
+    args = [batch_id]
+    if risk_level:
+        clauses.append("s.risk_level=%s")
+        args.append(risk_level)
+    if keyword:
+        like = f"%{keyword}%"
+        clauses.append("(s.recipe_id LIKE %s OR s.recipe_name LIKE %s OR s.category LIKE %s)")
+        args.extend([like, like, like])
+    if category:
+        clauses.append("s.category=%s")
+        args.append(category)
+    if min_production_count:
+        clauses.append("s.production_count >= %s")
+        args.append(int(min_production_count))
+    if min_power_w:
+        clauses.append("COALESCE(s.max_power_w,0) >= %s")
+        args.append(float(min_power_w))
+    if only_review:
+        clauses.append("s.review_status='待复核'")
+    join = ""
+    selected_rule_codes = parse_recipe_safety_rule_codes(rule_code, rule_codes)
+    if selected_rule_codes:
+        placeholders = ",".join(["%s"] * len(selected_rule_codes))
+        join = f"JOIN recipe_safety_hits h ON h.batch_id=s.batch_id AND h.recipe_id=s.recipe_id AND h.rule_code IN ({placeholders})"
+        args = selected_rule_codes + args
+    where_sql = " AND ".join(clauses)
+    total_row = fetch_one(f"SELECT COUNT(DISTINCT s.recipe_id) AS total FROM recipe_safety_summary s {join} WHERE {where_sql}", tuple(args)) or {}
+    limit = max(20, min(int(limit or 200), 1000))
+    offset = max(0, int(offset or 0))
+    rows = fetch_all(
+        f"""
+        SELECT DISTINCT s.*, b.batch_code
+        FROM recipe_safety_summary s
+        JOIN recipe_import_batches b ON b.id=s.batch_id
+        {join}
+        WHERE {where_sql}
+        ORDER BY s.risk_score DESC, s.production_count DESC, s.recipe_id
+        LIMIT %s OFFSET %s
+        """,
+        tuple(args + [limit, offset]),
+    )
+    for row in rows:
+        for key in ('risk_tags_json', 'hit_rule_codes_json'):
+            try:
+                row[key.replace('_json', '')] = json.loads(row.get(key) or '[]')
+            except Exception:
+                row[key.replace('_json', '')] = []
+    attach_recipe_safety_usage_cache(rows)
+    return {
+        'batch_id': batch_id,
+        'total': int(total_row.get('total') or 0),
+        'limit': limit,
+        'offset': offset,
+        'items': rows,
+        'overview': recipe_safety_filtered_overview(batch_id, join, where_sql, args),
+        'batch_overview': recipe_safety_batch_overview(batch_id),
+        'selected_rule_codes': selected_rule_codes,
+    }
+
+
+@app.get("/api/recipe-safety/summary")
+def recipe_safety_summary_api(
+    request: Request,
+    batch_id: int = Query(None),
+    risk_level: str = Query(''),
+    rule_code: str = Query(''),
+    rule_codes: str = Query(''),
+    keyword: str = Query(''),
+    category: str = Query(''),
+    min_production_count: int = Query(0),
+    min_power_w: int = Query(0),
+    only_review: int = Query(0),
+    limit: int = Query(200),
+    offset: int = Query(0),
+    authorization: str = Header(None),
+):
+    username = require_auth(authorization=authorization)
+    result = recipe_safety_summary_query(batch_id, risk_level, rule_code, rule_codes, keyword, category, min_production_count, min_power_w, bool(only_review), limit, offset)
+    log_event(username, 'recipe_safety_summary', request, detail={'batch_id': result.get('batch_id'), 'total': result.get('total'), 'rule_codes': result.get('selected_rule_codes')})
+    return result
+
+
+@app.get("/api/recipe-safety/usage-cache/stats")
+def recipe_safety_usage_cache_stats_api(request: Request, authorization: str = Header(None)):
+    username = require_auth(authorization=authorization)
+    result = recipe_safety_usage_cache_stats()
+    log_event(username, 'recipe_safety_usage_cache_stats', request, detail={'total': result.get('total')})
+    return result
+
+
+@app.get("/api/recipe-safety/usage-cache/prewarm-tasks")
+def recipe_safety_usage_cache_prewarm_tasks_api(request: Request, limit: int = Query(10), authorization: str = Header(None)):
+    username = require_auth(authorization=authorization)
+    tasks = recipe_safety_usage_prewarm_recent(limit)
+    log_event(username, 'recipe_safety_usage_prewarm_tasks', request, detail={'count': len(tasks)})
+    return {'tasks': tasks}
+
+
+@app.post("/api/recipe-safety/usage-cache/prewarm")
+def recipe_safety_usage_cache_prewarm_api(
+    payload: RecipeSafetyUsagePrewarmRequest,
+    request: Request,
+    authorization: str = Header(None),
+):
+    username = require_auth(authorization=authorization)
+    if payload.force_refresh and not is_admin(username):
+        raise HTTPException(status_code=403, detail='只有管理员可以强制刷新生产关联缓存')
+    limit = max(1, min(int(payload.limit or 5), RECIPE_SAFETY_USAGE_PREWARM_MAX))
+    days = max(1, min(int(payload.days or MAX_RECIPE_SEARCH_DAYS), MAX_RECIPE_SEARCH_DAYS))
+    selected_rules = parse_recipe_safety_rule_codes('', payload.rule_codes)
+    query = recipe_safety_summary_query(
+        batch_id=payload.batch_id or None,
+        risk_level=payload.risk_level,
+        rule_codes=",".join(selected_rules),
+        keyword=payload.keyword,
+        category=payload.category,
+        min_production_count=payload.min_production_count,
+        min_power_w=payload.min_power_w,
+        only_review=payload.only_review,
+        limit=max(20, limit),
+        offset=0,
+    )
+    rows = (query.get('items') or [])[:limit]
+    filters = {
+        'batch_id': query.get('batch_id'),
+        'risk_level': payload.risk_level,
+        'rule_codes': selected_rules,
+        'keyword': payload.keyword,
+        'category': payload.category,
+        'min_production_count': payload.min_production_count,
+        'min_power_w': payload.min_power_w,
+        'only_review': payload.only_review,
+        'limit': limit,
+        'days': days,
+    }
+    task = start_recipe_safety_usage_prewarm_task(rows, username, days, payload.force_refresh, filters)
+    log_event(username, 'recipe_safety_usage_prewarm', request, detail={'task_id': task.get('task_id'), 'total_count': task.get('total_count'), 'filters': filters})
+    return {'created': True, 'task': task}
+
+
+@app.get("/api/recipe-safety/usage-cache/prewarm/{task_id}")
+def recipe_safety_usage_cache_prewarm_status_api(task_id: str, request: Request, authorization: str = Header(None)):
+    username = require_auth(authorization=authorization)
+    task = recipe_safety_usage_prewarm_payload(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail='预热任务不存在或已过期')
+    log_event(username, 'recipe_safety_usage_prewarm_status', request, detail={'task_id': task_id, 'status': task.get('status')})
+    return task
+
+
+@app.post("/api/recipe-safety/usage-cache/prewarm/{task_id}/retry")
+def recipe_safety_usage_cache_prewarm_retry_api(
+    task_id: str,
+    payload: RecipeSafetyUsagePrewarmRetryRequest,
+    request: Request,
+    authorization: str = Header(None),
+):
+    username = require_auth(authorization=authorization)
+    if payload.force_refresh and not is_admin(username):
+        raise HTTPException(status_code=403, detail='只有管理员可以强制刷新生产关联缓存')
+    task = retry_recipe_safety_usage_prewarm_task(
+        task_id,
+        username,
+        limit=payload.limit,
+        force_refresh=payload.force_refresh,
+        only_failed=payload.only_failed,
+    )
+    log_event(username, 'recipe_safety_usage_prewarm_retry', request, detail={
+        'source_task_id': task_id,
+        'new_task_id': task.get('task_id'),
+        'total_count': task.get('total_count'),
+    })
+    return {'created': True, 'task': task}
+
+
+@app.get("/api/recipe-safety/recipes/{recipe_id}")
+def recipe_safety_recipe_detail(recipe_id: str, request: Request, batch_id: int = Query(None), authorization: str = Header(None)):
+    username = require_auth(authorization=authorization)
+    ensure_analytics_db()
+    batch_id = int(batch_id or latest_recipe_safety_batch_id() or 0)
+    base = fetch_one("SELECT * FROM recipe_safety_base WHERE batch_id=%s AND recipe_id=%s", (batch_id, recipe_id))
+    if not base:
+        raise HTTPException(status_code=404, detail="菜谱安全记录不存在")
+    summary = fetch_one("SELECT * FROM recipe_safety_summary WHERE batch_id=%s AND recipe_id=%s", (batch_id, recipe_id)) or {}
+    hits = fetch_all("SELECT * FROM recipe_safety_hits WHERE batch_id=%s AND recipe_id=%s ORDER BY severity DESC, rule_code, evidence_time", (batch_id, recipe_id))
+    steps = fetch_all("SELECT * FROM recipe_safety_steps WHERE batch_id=%s AND recipe_id=%s ORDER BY step_index", (batch_id, recipe_id))
+    ingredients = fetch_all("SELECT * FROM recipe_safety_ingredients WHERE batch_id=%s AND recipe_id=%s ORDER BY ingredient_index", (batch_id, recipe_id))
+    for row in (base, summary):
+        for key in list(row.keys()):
+            if key.endswith('_json') and row.get(key):
+                try:
+                    row[key[:-5]] = json.loads(row[key])
+                except Exception:
+                    pass
+    for row in hits:
+        try:
+            row['evidence'] = json.loads(row.get('evidence_json') or '{}')
+        except Exception:
+            row['evidence'] = {}
+    usage = recipe_safety_usage_placeholder()
+    log_event(username, 'recipe_safety_detail', request, detail={'batch_id': batch_id, 'recipe_id': recipe_id})
+    return {'batch_id': batch_id, 'base': base, 'summary': summary, 'hits': hits, 'steps': steps[:500], 'ingredients': ingredients[:500], 'usage': usage}
+
+
+@app.get("/api/recipe-safety/recipes/{recipe_id}/usage")
+def recipe_safety_recipe_usage(
+    recipe_id: str,
+    request: Request,
+    batch_id: int = Query(None),
+    days: int = Query(MAX_RECIPE_SEARCH_DAYS),
+    force_refresh: int = Query(0),
+    authorization: str = Header(None),
+):
+    username = require_auth(authorization=authorization)
+    ensure_analytics_db()
+    batch_id = int(batch_id or latest_recipe_safety_batch_id() or 0)
+    base = fetch_one("SELECT recipe_id, recipe_name FROM recipe_safety_base WHERE batch_id=%s AND recipe_id=%s", (batch_id, recipe_id))
+    if not base:
+        raise HTTPException(status_code=404, detail="菜谱安全记录不存在")
+    usage = recipe_safety_usage_lookup(
+        base.get('recipe_id'),
+        base.get('recipe_name'),
+        days=days,
+        force_refresh=bool(force_refresh),
+    )
+    log_event(
+        username,
+        'recipe_safety_usage',
+        request,
+        detail={
+            'batch_id': batch_id,
+            'recipe_id': recipe_id,
+            'match_status': usage.get('match_status'),
+            'cache_hit': bool((usage.get('cache') or {}).get('hit')),
+        },
+    )
+    return usage
+
+
+@app.get("/api/recipe-safety/rules")
+def recipe_safety_rules_api(request: Request, authorization: str = Header(None)):
+    username = require_auth(authorization=authorization)
+    ensure_analytics_db()
+    if not fetch_one("SELECT rule_code FROM recipe_safety_rules LIMIT 1"):
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                seed_recipe_safety_rules(cur, DEFAULT_RULE_CONFIG)
+            conn.commit()
+        finally:
+            conn.close()
+    rows = fetch_all("SELECT * FROM recipe_safety_rules ORDER BY rule_code")
+    log_event(username, 'recipe_safety_rules', request, detail={'count': len(rows)})
+    return {'items': rows, 'rule_version': RECIPE_SAFETY_RULE_VERSION}
+
+
+@app.post("/api/recipe-safety/rules/{rule_code}/toggle")
+def recipe_safety_rule_toggle(rule_code: str, request: Request, authorization: str = Header(None)):
+    username = require_admin(authorization=authorization)
+    ensure_analytics_db()
+    row = fetch_one("SELECT enabled FROM recipe_safety_rules WHERE rule_code=%s", (rule_code,))
+    if not row:
+        raise HTTPException(status_code=404, detail="规则不存在")
+    enabled = 0 if int(row.get('enabled') or 0) else 1
+    execute_local("UPDATE recipe_safety_rules SET enabled=%s, updated_at=%s WHERE rule_code=%s", (enabled, datetime.now().replace(microsecond=0), rule_code))
+    log_event(username, 'recipe_safety_rule_toggle', request, detail={'rule_code': rule_code, 'enabled': enabled})
+    return {'rule_code': rule_code, 'enabled': enabled}
+
+
+@app.post("/api/recipe-safety/import")
+def recipe_safety_import_api(payload: RecipeSafetyImportRequest, request: Request, authorization: str = Header(None)):
+    username = require_admin(authorization=authorization)
+    path = Path(payload.file_path)
+    if not path.exists() or not path.is_file():
+        raise HTTPException(status_code=404, detail="导入文件不存在")
+    if path.suffix.lower() != '.xlsx':
+        raise HTTPException(status_code=400, detail="仅支持 .xlsx 文件")
+    try:
+        output_path = payload.output_path or str(CACHE_DIR / f"recipe_safety_cleaned_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx")
+        analysis = parse_recipe_safety_workbook(path, batch_code=payload.batch_name, imported_by=username)
+        persisted = persist_recipe_safety_analysis(analysis, force=payload.force, dry_run=payload.dry_run, output_path=output_path)
+        if not payload.dry_run:
+            write_cleaned_workbook(path, analysis, output_path)
+            execute_local("UPDATE recipe_import_batches SET output_path=%s WHERE id=%s", (output_path, persisted['batch_id']))
+        log_event(username, 'recipe_safety_import', request, detail={'batch_id': persisted.get('batch_id'), 'file': path.name, 'dry_run': payload.dry_run})
+        return {'batch_id': persisted.get('batch_id'), 'dry_run': payload.dry_run, 'output_path': output_path, 'overview': analysis['overview'], 'counts': persisted}
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"菜谱安全清洗导入失败：{exc}")
+
+
+@app.get("/api/recipe-safety/export")
+def recipe_safety_export_api(
+    request: Request,
+    batch_id: int = Query(None),
+    risk_level: str = Query(''),
+    rule_code: str = Query(''),
+    rule_codes: str = Query(''),
+    keyword: str = Query(''),
+    category: str = Query(''),
+    min_production_count: int = Query(0),
+    min_power_w: int = Query(0),
+    only_review: int = Query(0),
+    authorization: str = Header(None),
+):
+    username = require_auth(authorization=authorization)
+    requested_batch_id = int(batch_id or latest_recipe_safety_batch_id() or 0)
+    has_filters = any([
+        risk_level, rule_code, rule_codes, keyword, category,
+        bool(min_production_count), bool(min_power_w), bool(only_review),
+    ])
+    if requested_batch_id and not has_filters:
+        batch = fetch_one("SELECT output_path FROM recipe_import_batches WHERE id=%s", (requested_batch_id,))
+        output_path = Path(batch.get('output_path') or '') if batch else None
+        if output_path and output_path.exists():
+            log_event(username, 'recipe_safety_export_full', request, detail={'batch_id': requested_batch_id, 'path': str(output_path)})
+            return FileResponse(
+                output_path,
+                media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                filename=f"recipe_safety_cleaned_{requested_batch_id}.xlsx",
+            )
+    selected_rule_codes = parse_recipe_safety_rule_codes(rule_code, rule_codes)
+    result = recipe_safety_summary_query(batch_id, risk_level, rule_code, rule_codes, keyword, category, min_production_count, min_power_w, bool(only_review), 1000, 0)
+    batch_id = result.get('batch_id')
+    rows = result.get('items') or []
+    if batch_id and selected_rule_codes:
+        placeholders = ",".join(["%s"] * len(selected_rule_codes))
+        hits = fetch_all(
+            f"SELECT recipe_id, recipe_name, rule_code, rule_name, severity, evidence_type, evidence_time, evidence_power_w, evidence_duration_seconds, evidence_commands, explanation FROM recipe_safety_hits WHERE batch_id=%s AND rule_code IN ({placeholders}) ORDER BY recipe_id, rule_code",
+            tuple([batch_id] + selected_rule_codes),
+        )
+    else:
+        hits = fetch_all(
+            "SELECT recipe_id, recipe_name, rule_code, rule_name, severity, evidence_type, evidence_time, evidence_power_w, evidence_duration_seconds, evidence_commands, explanation FROM recipe_safety_hits WHERE batch_id=%s ORDER BY recipe_id, rule_code",
+            (batch_id,),
+        ) if batch_id else []
+    wb = Workbook()
+    wb.remove(wb.active)
+    write_sheet(wb, '筛选结果', rows, [
+        ('recipe_id', '菜谱ID'), ('recipe_name', '菜谱名称'), ('category', '分类'),
+        ('production_count', '生产次数'), ('device_count', '设备数'), ('customer_count', '客户数'),
+        ('max_power_w', '最大功率W'), ('initial_temperature', '初始温度'), ('risk_score', '分数'),
+        ('risk_level', '候选风险等级'), ('risk_tags', '候选风险标签'), ('hit_rule_codes', '命中规则'),
+        ('review_status', '复核状态'), ('review_note', '备注'),
+    ])
+    write_sheet(wb, '规则命中明细', hits, [
+        ('recipe_id', '菜谱ID'), ('recipe_name', '菜谱名称'), ('rule_code', '规则编码'),
+        ('rule_name', '规则名称'), ('severity', '等级'), ('evidence_type', '证据类型'),
+        ('evidence_time', '时间'), ('evidence_power_w', '功率W'), ('evidence_duration_seconds', '持续秒'),
+        ('evidence_commands', '动作'), ('explanation', '说明'),
+    ])
+    output = BytesIO()
+    wb.save(output)
+    output.seek(0)
+    log_event(username, 'recipe_safety_export', request, detail={'batch_id': batch_id, 'rows': len(rows)})
+    filename = f"recipe_safety_export_{batch_id or 'none'}.xlsx"
+    return StreamingResponse(
+        output,
+        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
+
 # ── Safety Scan APIs ──────────────────────────────────────────────
 
 @app.get("/api/safety/overview")
@@ -9749,6 +13902,29 @@ def safety_trends_api(
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"安全趋势查询失败：{exc}")
+
+
+@app.get("/api/recipe-dry-spice/dashboard")
+def recipe_dry_spice_dashboard_api(
+    request: Request,
+    days: int = Query(60),
+    limit: int = Query(120),
+    refresh: int = Query(0),
+    authorization: str = Header(None),
+):
+    username = require_auth(authorization=authorization)
+    try:
+        result = get_cached_recipe_dry_spice_dashboard(days=days, force_refresh=bool(refresh))
+        limited = limit_recipe_dry_spice_dashboard(result, limit=limit)
+        log_event(username, 'recipe_dry_spice_dashboard', request, detail={
+            'days': limited.get('params', {}).get('days'),
+            'cache_hit': bool(limited.get('cache', {}).get('hit')),
+            'total_recipes': limited.get('overview', {}).get('total_recipes'),
+            'no_dry_spice_count': limited.get('overview', {}).get('no_dry_spice_count'),
+        })
+        return limited
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"干料缺失看板生成失败：{exc}")
 
 
 @app.get("/api/recipe-search")
@@ -10402,12 +14578,24 @@ def auto_parse_cycle():
             )
         except HTTPException as exc:
             reason = str(exc.detail)
-            parse_status = 'no_production_match' if exc.status_code == 404 and ('没有匹配到生产记录' in reason or 'DB 未匹配到生产记录' in reason) else 'parse_failed'
-            mark_log_package_status(sn, file_id, parse_status=parse_status, error_message=reason)
-            execute_local(
-                "UPDATE watched_devices SET last_error=%s, updated_at=%s WHERE sn=%s",
-                (reason[:500], datetime.now().replace(microsecond=0), sn),
-            )
+            if exc.status_code == 404 and ('没有匹配到生产记录' in reason or 'DB 未匹配到生产记录' in reason or 'DB 未匹配' in reason):
+                outcome = mark_no_db_match_from_log_diagnostics(sn, file_id, fallback_message=reason)
+                if outcome.get('status') == 'partial':
+                    execute_local(
+                        "UPDATE watched_devices SET last_parse_at=%s, last_error=NULL, updated_at=%s WHERE sn=%s",
+                        (datetime.now().replace(microsecond=0), datetime.now().replace(microsecond=0), sn),
+                    )
+                else:
+                    execute_local(
+                        "UPDATE watched_devices SET last_error=%s, updated_at=%s WHERE sn=%s",
+                        ((outcome.get('error_message') or reason)[:500], datetime.now().replace(microsecond=0), sn),
+                    )
+            else:
+                mark_log_package_status(sn, file_id, parse_status='parse_failed', error_message=reason)
+                execute_local(
+                    "UPDATE watched_devices SET last_error=%s, updated_at=%s WHERE sn=%s",
+                    (reason[:500], datetime.now().replace(microsecond=0), sn),
+                )
         except Exception as exc:
             reason = f"自动解析失败：{exc}"
             mark_log_package_status(sn, file_id, parse_status='parse_failed', error_message=reason)
@@ -10437,6 +14625,22 @@ def kick_auto_parse_once():
         except Exception as exc:
             print(f"auto parse kick failed: {exc}")
     threading.Thread(target=run_once, name="zhiku-auto-parse-kick", daemon=True).start()
+
+def prepare_heating_rate_package(file_row):
+    """Reuse the governed lifecycle cache without issuing per-device source queries."""
+    zip_path, _ = ensure_log_package_downloaded(file_row, force=False)
+    unzip_dir, _, _ = ensure_log_package_unzipped(file_row, zip_path, force=False)
+    return unzip_dir
+
+HEATING_RATE_MONITOR_SERVICE = register_heating_rate_monitor(
+    app,
+    local_connection_factory=get_conn,
+    source_connection_factory=lambda database: get_source_conn(database),
+    prepare_package=prepare_heating_rate_package,
+    require_auth=require_auth,
+    require_admin=require_admin,
+    audit_event=log_event,
+)
 
 @app.on_event("startup")
 def startup_tasks():

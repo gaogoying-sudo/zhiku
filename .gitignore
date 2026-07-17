@@ -15,6 +15,7 @@ config/*.env
 output/
 dist/
 handover/
+起火风险监控策略整合分析报告/
 
 docs/010*/
 docs/**/*.log

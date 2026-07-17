@@ -30,12 +30,6 @@ SAFE_COMMANDS = {
     "status": ["make", "status"],
 }
 
-DEPLOY_COMMANDS = {
-    "deploy": ["make", "deploy"],
-    "release": ["make", "release"],
-}
-
-
 def ollama_generate(model: str, prompt: str) -> str:
     payload = {
         "model": model,
@@ -61,16 +55,14 @@ def ollama_generate(model: str, prompt: str) -> str:
     return str(body.get("response") or "").strip()
 
 
-def run_command(command_key: str, allow_deploy: bool, smoke_keyword: str, smoke_sn: str) -> tuple[int, str, str]:
+def run_command(command_key: str, smoke_keyword: str, smoke_sn: str) -> tuple[int, str, str]:
     commands = dict(SAFE_COMMANDS)
-    if allow_deploy:
-        commands.update(DEPLOY_COMMANDS)
     if command_key not in commands:
         allowed = ", ".join(sorted(commands))
         raise SystemExit(f"Command '{command_key}' is not allowed. Allowed: {allowed}")
 
     env = os.environ.copy()
-    if command_key in {"smoke", "release"}:
+    if command_key == "smoke":
         if smoke_keyword:
             env["SMOKE_KEYWORD"] = smoke_keyword
         if smoke_sn:
@@ -84,7 +76,7 @@ def run_command(command_key: str, allow_deploy: bool, smoke_keyword: str, smoke_
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=900 if command_key in {"deploy", "release"} else 180,
+        timeout=180,
     )
     output = proc.stdout[-MAX_OUTPUT_CHARS:]
     return proc.returncode, shlex.join(cmd), output
@@ -112,8 +104,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=["plan", "run", "summarize"], default="summarize")
     parser.add_argument("--task", default="", help="task description for the local model")
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--command", choices=sorted(set(SAFE_COMMANDS) | set(DEPLOY_COMMANDS)), help="allowed command key")
-    parser.add_argument("--allow-deploy", action="store_true", help="allow deploy/release command keys")
+    parser.add_argument("--command", choices=sorted(SAFE_COMMANDS), help="allowed command key")
     parser.add_argument("--smoke-keyword", default=os.environ.get("SMOKE_KEYWORD", "appVersion"))
     parser.add_argument("--smoke-sn", default=os.environ.get("SMOKE_SN", ""))
     parser.add_argument("--input-file", help="optional file whose content should be summarized")
@@ -126,7 +117,7 @@ def main() -> int:
     if args.mode == "run":
         if not args.command:
             raise SystemExit("--command is required in run mode")
-        code, command_text, output = run_command(args.command, args.allow_deploy, args.smoke_keyword, args.smoke_sn)
+        code, command_text, output = run_command(args.command, args.smoke_keyword, args.smoke_sn)
     elif args.input_file:
         output = Path(args.input_file).read_text(encoding="utf-8")[-MAX_OUTPUT_CHARS:]
     else:

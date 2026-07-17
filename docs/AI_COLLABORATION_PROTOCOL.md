@@ -19,10 +19,11 @@
 所有 AI 都按下面顺序读取信息：
 
 1. `docs/AI_COLLABORATION_PROTOCOL.md`：协作规则、交接格式、部署记录要求。
-2. `docs/SHARED_CONTEXT.md`：项目背景、现有功能、关键表、风险和近期状态。
-3. `docs/progress.md`：按日期记录已完成事项、线上变更、验证结果和遗留问题。
-4. `handover/02-DEPLOYMENT-AND-RECOVERY.md`：部署与恢复步骤。
-5. `handover/01-SECRETS-AND-ACCOUNTS.md`：敏感账号密码，只能本地受控阅读，不能复制到聊天、提交到 Git 或打包外发。
+2. `docs/MULTI_DIALOG_COLLABORATION.md`：总控对话与专项子对话的分工、锁定、交付和回收规则。
+3. `docs/SHARED_CONTEXT.md`：项目背景、现有功能、关键表、风险和近期状态。
+4. `docs/progress.md`：按日期记录已完成事项、线上变更、验证结果和遗留问题。
+5. `handover/02-DEPLOYMENT-AND-RECOVERY.md`：部署与恢复步骤。
+6. `handover/01-SECRETS-AND-ACCOUNTS.md`：敏感账号密码，只能本地受控阅读，不能复制到聊天、提交到 Git 或打包外发。
 
 代码事实来源：
 
@@ -78,28 +79,23 @@ make check
 
 ## 5. 云端部署流程
 
-优先使用标准脚本：
+明确获得生产部署授权后，优先使用本地确定性工具：
 
 ```bash
-make deploy
+zhiku-release release --confirm-production --keyword "本轮独有页面关键词" --sn 0105222506020185
 ```
 
-脚本会从本地敏感交接文件读取 SSH/sudo 信息，不会打印明文密码。
+该工具固定执行本地检查、部署、冒烟重试和容器状态断言，并输出不含密钥的结构化结果。首次使用可运行 `make install-release-tool`。底层脚本会从本地敏感交接文件读取 SSH/sudo 信息，不会打印明文密码或覆盖云端 `.env`。
 
-如需手工排障，从本地 `deploy` 目录上传到云端，必须排除缓存和数据库目录：
+默认只允许干净工作树上线。若用户明确要求部署当前未提交改动，必须先审阅 `git status --short`，确认范围后才追加 `--allow-dirty`；不得为了省事长期默认开启。
+
+只有全局命令不可用时，才从仓库根目录调用同一个编排器：
 
 ```bash
-COPYFILE_DISABLE=1 tar --exclude='api_cache' --exclude='db_data' --exclude='._*' -czf - . \
-  | ssh -o StrictHostKeyChecking=no ubuntu@82.156.187.35 \
-  'mkdir -p /opt/zhiku-dashboard && tar --no-same-owner --warning=no-unknown-keyword -xzf - -C /opt/zhiku-dashboard'
+python3 scripts/zhiku_release.py release --confirm-production --keyword "本轮独有页面关键词" --sn 0105222506020185
 ```
 
-然后在云端重建：
-
-```bash
-ssh -tt -o StrictHostKeyChecking=no ubuntu@82.156.187.35 \
-  'cd /opt/zhiku-dashboard && sudo -S docker compose up -d --force-recreate --build'
-```
+不要再用 tar 直接覆盖 `/opt/zhiku-dashboard/backend` 或 `frontend`，也不要从根目录手工执行旧 Compose；标准工具使用不可变版本目录、固定 Compose project 和 `current` 原子切换。确需恢复旧版本时，先确认 `current`/目标 release，再按回滚记录流程操作。
 
 说明：
 
@@ -212,6 +208,23 @@ make status
 - `前端/设备概览`
 - `部署/运维`
 - `文档/交接`
+
+## 9.1 多对话协作
+
+当用户希望把智库拆成多个子对话并行开发时，按 `docs/MULTI_DIALOG_COLLABORATION.md` 执行。
+
+默认结构：
+
+- 总控对话：当前主对话，负责拆任务、收摘要、合并、部署、验收。
+- 专项子对话：日志生命周期、热安全证据、菜谱安全、数据底座、产品体验、运维发布。
+
+子对话必须遵守：
+
+- 先读 `docs/SUBDIALOG_TEMPLATES.md` 中的通用模板和对应专项模板。
+- 每轮结束写交付摘要到 `docs/subdialog-handoffs/`，或至少在最终回复中按模板输出。
+- 不直接大改 `docs/SHARED_CONTEXT.md` 和 `docs/progress.md`；交给总控统一合并。
+- 不擅自部署云端；除非用户明确授权该子对话负责部署。
+- 如需要长期跟踪，在 `docs/SUBDIALOG_THREAD_REGISTRY.md` 登记对话名称、Thread ID 或链接。
 
 敏感配置保护补充：
 
