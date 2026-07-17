@@ -248,6 +248,33 @@ def parse_raw_power_points(text: str) -> List[Dict[str, Any]]:
     return sorted(points.values(), key=lambda row: (row["absolute_time_seconds"], row["line_no"]))
 
 
+def infer_rated_power_from_log(
+    power_rows: Sequence[Mapping[str, Any]],
+) -> Tuple[Optional[float], Optional[str]]:
+    """Infer 12/15kW from the maximum power recorded in one cook window."""
+
+    for key, source in (
+        ("command_power_kw", "log_command_power_max"),
+        ("actual_power_kw", "log_actual_power_max"),
+    ):
+        values = []
+        for row in power_rows:
+            try:
+                value = float(row.get(key))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and value > 0:
+                values.append(value)
+        if not values:
+            continue
+        maximum = max(values)
+        if 14.0 <= maximum <= 16.0:
+            return 15.0, source
+        if 11.0 <= maximum <= 13.0:
+            return 12.0, source
+    return None, None
+
+
 def _read_bounded_text(path: Path) -> Tuple[Optional[str], Optional[str]]:
     try:
         size = path.stat().st_size
@@ -342,7 +369,7 @@ class RawPackageEvidence:
         power_points.sort(key=lambda row: (row["absolute_time_seconds"], row.get("line_no") or 0))
         return cls(package, temperature_streams, power_points, file_evidence)
 
-    def evaluate_job(self, job: Mapping[str, Any], rated_power_kw: float) -> Dict[str, Any]:
+    def evaluate_job(self, job: Mapping[str, Any], rated_power_kw: Optional[float]) -> Dict[str, Any]:
         cook_start = _as_datetime(job.get("cook_start_time"))
         cook_end = _as_datetime(job.get("cook_end_time"))
         if cook_start is None or cook_end is None or cook_end <= cook_start:
@@ -365,6 +392,17 @@ class RawPackageEvidence:
             for row in self.power_points
             if start_abs - 2.0 <= row["absolute_time_seconds"] <= end_abs + 2.0
         ]
+        effective_power = float(rated_power_kw) if rated_power_kw in (12.0, 15.0) else None
+        power_source = "device_metadata" if effective_power is not None else None
+        if effective_power is None:
+            effective_power, power_source = infer_rated_power_from_log(power_rows)
+        if effective_power is None:
+            return {
+                "calculation_status": "invalid",
+                "failure_reason": "rated_power_unknown",
+                "source_file_id": self.package.get("id"),
+                "power_points": power_rows,
+            }
 
         failures: List[str] = []
         for stream in self.temperature_streams:
@@ -391,9 +429,11 @@ class RawPackageEvidence:
             result = calculate_heating_rate(
                 temperature_rows,
                 power_rows,
-                rated_power_kw=rated_power_kw,
+                rated_power_kw=effective_power,
                 sample_interval_seconds=parsed.get("sample_interval_seconds"),
             )
+            result["rated_power_kw"] = effective_power
+            result["rated_power_source"] = power_source
             result["source_file_id"] = self.package.get("id")
             result["raw_temperature_file"] = stream.get("source_file")
             result["sample_info"] = {
@@ -419,6 +459,8 @@ class RawPackageEvidence:
             "calculation_status": "invalid",
             "failure_reason": failure,
             "source_file_id": self.package.get("id"),
+            "rated_power_kw": effective_power,
+            "rated_power_source": power_source,
             "sample_info": {"file_evidence": self.file_evidence},
             "power_points": power_rows,
         }
@@ -1210,8 +1252,6 @@ class HeatingRateMonitorService:
     ) -> Dict[str, Any]:
         if int(job.get("whether") if job.get("whether") is not None else -1) != 2:
             return {"calculation_status": "invalid", "failure_reason": "cook_not_successful"}
-        if rated_power_kw not in (12.0, 15.0):
-            return {"calculation_status": "invalid", "failure_reason": "rated_power_unknown"}
         candidates = self._candidate_packages(job, packages)
         if not candidates:
             return {"calculation_status": "log_delayed", "failure_reason": "log_delayed"}
@@ -1277,6 +1317,19 @@ class HeatingRateMonitorService:
         selected = selection.get("selected_job")
         measurement = selection.get("measurement")
         if not selected or not measurement:
+            inferred = [
+                row for row in evaluated.values()
+                if row.get("rated_power_kw") in (12.0, 15.0)
+            ]
+            inferred_powers = {float(row["rated_power_kw"]) for row in inferred}
+            if len(inferred_powers) == 1:
+                base["rated_power_kw"] = inferred_powers.pop()
+                power_sources = {
+                    str(row.get("rated_power_source"))
+                    for row in inferred if row.get("rated_power_source")
+                }
+                if len(power_sources) == 1:
+                    base["lineage"]["rated_power_source"] = power_sources.pop()
             reasons = [row.get("failure_reason") for row in selection.get("skipped_jobs") or []]
             delayed_only = bool(reasons) and all(reason in {"log_delayed", "cook_not_successful"} for reason in reasons)
             status = "log_delayed" if delayed_only and "log_delayed" in reasons else "no_qualified_job"
@@ -1300,6 +1353,7 @@ class HeatingRateMonitorService:
         base.update({
             "calculation_status": "valid",
             "failure_reason": None,
+            "rated_power_kw": measurement.get("rated_power_kw") or item.get("rated_power_kw"),
             "source_file_id": measurement.get("source_file_id"),
             "cook_job_id": selected.get("source_cook_job_id") or selected.get("id"),
             "selected_job_name": selected.get("recipe_name"),
@@ -1326,6 +1380,7 @@ class HeatingRateMonitorService:
                 "selected_source_job_id": selected.get("source_cook_job_id") or selected.get("id"),
                 "selected_source_file_id": measurement.get("source_file_id"),
                 "raw_temperature_file": measurement.get("raw_temperature_file"),
+                "rated_power_source": measurement.get("rated_power_source") or "device_metadata",
             },
         })
         return base

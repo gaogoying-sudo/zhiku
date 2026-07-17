@@ -32,7 +32,7 @@ def raw_timestamp(value):
     return value.strftime("%Y-%m-%d_%H:%M:%S.%f")[:-3]
 
 
-def make_raw_package(root: Path, start: datetime, *, rate: float = 5.0):
+def make_raw_package(root: Path, start: datetime, *, rate: float = 5.0, power_kw: float = 15.0):
     temperature = []
     power = []
     for index in range(51):
@@ -40,7 +40,8 @@ def make_raw_package(root: Path, start: datetime, *, rate: float = 5.0):
         timestamp = start + timedelta(seconds=offset)
         c1 = 45.0 + rate * offset
         temperature.append(f"[{raw_timestamp(timestamp)}] 0_{c1:.3f}_0")
-        power.append(f"[{raw_timestamp(timestamp)}] 功率: 15000_15000 温度:_0_0_0")
+        power_w = int(power_kw * 1000)
+        power.append(f"[{raw_timestamp(timestamp)}] 功率: {power_w}_{power_w} 温度:_0_0_0")
     (root / "temperature.log").write_text("\n".join(temperature), encoding="utf-8")
     (root / "android.log").write_text("\n".join(power), encoding="utf-8")
 
@@ -286,6 +287,48 @@ class ClassificationStore:
 
 
 class DailySelectionTest(unittest.TestCase):
+    def test_log_command_power_infers_rating_when_device_metadata_is_missing(self):
+        start = datetime(2026, 7, 16, 9, 0, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_raw_package(root, start, power_kw=12.0)
+            service = HeatingRateMonitorService(
+                ClassificationStore(),
+                source=None,
+                prepare_package=lambda package: root,
+            )
+            fact = service._calculate_item(
+                "run-1",
+                {
+                    "stat_date": date(2026, 7, 16),
+                    "sn": "SN-POWER-FROM-LOG",
+                    "rated_power_kw": None,
+                    "hardware_status": "pending_validation",
+                    "production_count": 1,
+                    "jobs": [{
+                        "id": 1,
+                        "source_cook_job_id": 1,
+                        "recipe_name": "power inferred",
+                        "whether": 2,
+                        "cook_start_time": start,
+                        "cook_end_time": start + timedelta(seconds=25),
+                    }],
+                },
+                [{
+                    "id": 88,
+                    "sn": "SN-POWER-FROM-LOG",
+                    "file_name": "daily.zip",
+                    "url": "https://example.invalid/x",
+                    "create_time": start,
+                }],
+                {},
+            )
+
+        self.assertEqual(fact["calculation_status"], "valid")
+        self.assertEqual(fact["rated_power_kw"], 12.0)
+        self.assertEqual(fact["lineage"]["rated_power_source"], "log_command_power_max")
+        self.assertAlmostEqual(fact["t_raw_c_per_second"], 5.0, places=6)
+
     def test_first_failed_job_is_retained_before_second_valid_job(self):
         start = datetime(2026, 7, 16, 9, 0, 0)
         with tempfile.TemporaryDirectory() as directory:
